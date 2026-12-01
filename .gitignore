@@ -12,3 +12,7 @@ data-pipeline/cache/
 **/__pycache__/
 *.backup-*.geojson
 firebase-debug.log
+/data-pipeline/cache/*.osm.pbf
+/data-pipeline/cache/*.osm.pbf.part
+/data-pipeline/output/*.osm.pbf
+/data-pipeline/cache/*.osm.pbf.md5
