@@ -9,6 +9,7 @@ import time
 import xml.etree.ElementTree as ET
 
 import requests
+from shapely.geometry import LineString, box
 
 
 OUTPUT_DIR = Path(__file__).resolve().parent / "output"
@@ -27,7 +28,7 @@ REQUEST_CONNECT_TIMEOUT_SECONDS = 20
 REQUEST_READ_TIMEOUT_SECONDS = 120
 
 # Include dedicated pedestrian ways and roads that can carry pedestrian access.
-HIGHWAY_VALUES = "footway|path|pedestrian|steps|service|living_street|residential|cycleway|track"
+HIGHWAY_VALUES = "footway|path|pedestrian|steps|crossing|cycleway|bridleway|corridor|service|living_street|residential|track|unclassified|road|tertiary|secondary|primary"
 
 
 def bbox_tiles(bbox, tile_size):
@@ -111,11 +112,18 @@ def element_to_feature(element):
     if element.get("type") != "way":
         return None
     geometry = element.get("geometry", [])
-    if len(geometry) < 2:
-        return None
     tags = element.get("tags", {})
-    coordinates = [[point["lon"], point["lat"]] for point in geometry]
+    if isinstance(geometry, dict):
+        geojson_geometry = geometry
+    else:
+        if len(geometry) < 2:
+            return None
+        coordinates = [[point["lon"], point["lat"]] for point in geometry]
+        geojson_geometry = {"type": "LineString", "coordinates": coordinates}
     properties = {
+        **tags,
+        "osm_id": int(element["id"]),
+        "osm_type": "way",
         "path_id": f"osm_way_{element['id']}",
         "highway": tags.get("highway", "unknown"),
         "surface": tags.get("surface", "unknown"),
@@ -135,7 +143,7 @@ def element_to_feature(element):
     return {
         "type": "Feature",
         "id": properties["path_id"],
-        "geometry": {"type": "LineString", "coordinates": coordinates},
+        "geometry": geojson_geometry,
         "properties": properties,
     }
 
@@ -188,30 +196,57 @@ def extract_geofabrik(bbox, pbf_url, pbf_file):
     elements_by_id = {}
 
     class PedestrianWayHandler(osmium.SimpleHandler):
+        def __init__(self):
+            super().__init__()
+            self.invalid_ways = 0
+
         def way(self, way):
             tags = dict(way.tags)
             if "sidewalk" not in tags and tags.get("highway") not in set(HIGHWAY_VALUES.split("|")):
                 return
+            foot_access = tags.get("foot", "").lower()
+            if foot_access == "no":
+                return
+            if tags.get("access", "").lower() in {"no", "private"} and foot_access not in {"yes", "designated", "permissive", "official"}:
+                return
             coordinates = []
             for node in way.nodes:
                 if not node.location.valid():
+                    self.invalid_ways += 1
                     return
-                coordinates.append([node.location.lon, node.location.lat])
-            if len(coordinates) < 2 or not any(
-                west <= coordinate[0] <= east and south <= coordinate[1] <= north
-                for coordinate in coordinates
-            ):
+                lon, lat = node.location.lon, node.location.lat
+                if not (-180 <= lon <= 180 and -90 <= lat <= 90):
+                    self.invalid_ways += 1
+                    return
+                coordinates.append([lon, lat])
+            if len(coordinates) < 2:
+                self.invalid_ways += 1
                 return
-            elements_by_id[way.id] = {"type": "way", "id": way.id, "tags": tags, "geometry": [
-                {"lon": coordinate[0], "lat": coordinate[1]} for coordinate in coordinates
-            ]}
+            line = LineString(coordinates)
+            clipped = line.intersection(box(west, south, east, north))
+            if clipped.is_empty:
+                return
+            if clipped.geom_type == "LineString":
+                geometry = {"type": "LineString", "coordinates": list(clipped.coords)}
+            elif clipped.geom_type == "MultiLineString":
+                geometry = {"type": "MultiLineString", "coordinates": [list(part.coords) for part in clipped.geoms]}
+            elif clipped.geom_type == "GeometryCollection":
+                parts = [part for part in clipped.geoms if part.geom_type == "LineString" and len(part.coords) >= 2]
+                if not parts:
+                    return
+                geometry = ({"type": "LineString", "coordinates": list(parts[0].coords)}
+                            if len(parts) == 1 else
+                            {"type": "MultiLineString", "coordinates": [list(part.coords) for part in parts]})
+            else:
+                return
+            elements_by_id[way.id] = {"type": "way", "id": way.id, "tags": tags, "geometry": geometry}
 
     handler = PedestrianWayHandler()
     handler.apply_file(str(pbf_file), locations=True)
     features = [element_to_feature(element) for element in elements_by_id.values()]
     features = [feature for feature in features if feature]
     features.sort(key=lambda feature: feature["id"])
-    return features, pbf_size
+    return features, pbf_size, handler.invalid_ways
 
 
 def backup_output():
@@ -223,13 +258,46 @@ def backup_output():
     return backup
 
 
+def validate_features(features, bbox):
+    west, south, east, north = bbox
+    osm_ids = [feature["properties"]["osm_id"] for feature in features]
+    highway_counts = {}
+    geometry_counts = {}
+    invalid_coordinates = 0
+    outside_bbox_coordinates = 0
+    for feature in features:
+        props = feature["properties"]
+        highway = props.get("highway", "unknown")
+        highway_counts[highway] = highway_counts.get(highway, 0) + 1
+        geometry = feature["geometry"]
+        geometry_counts[geometry["type"]] = geometry_counts.get(geometry["type"], 0) + 1
+        lines = (geometry["coordinates"] if geometry["type"] == "MultiLineString"
+                 else [geometry["coordinates"]])
+        for line in lines:
+            for lon, lat in line:
+                if not (-180 <= lon <= 180 and -90 <= lat <= 90):
+                    invalid_coordinates += 1
+                if not (west - 1e-9 <= lon <= east + 1e-9 and south - 1e-9 <= lat <= north + 1e-9):
+                    outside_bbox_coordinates += 1
+    return {
+        "feature_count": len(features),
+        "unique_osm_way_ids": len(set(osm_ids)),
+        "duplicate_osm_way_ids": len(osm_ids) - len(set(osm_ids)),
+        "invalid_coordinate_count": invalid_coordinates,
+        "outside_bbox_coordinate_count": outside_bbox_coordinates,
+        "geometry_types": geometry_counts,
+        "highway_counts": dict(sorted(highway_counts.items())),
+        "bbox": {"west": west, "south": south, "east": east, "north": north},
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description="Extract Mangalore pedestrian-related OSM ways.")
     parser.add_argument("--bbox", type=parse_bbox, default=DEFAULT_BBOX, help="west,south,east,north")
     parser.add_argument("--tile-size", type=float, default=DEFAULT_TILE_SIZE, help="Tile size in degrees.")
     parser.add_argument("--delay", type=float, default=REQUEST_DELAY_SECONDS, help="Delay between Overpass requests.")
     parser.add_argument("--overpass-url", default=DEFAULT_OVERPASS_URL, help="Overpass API interpreter URL.")
-    parser.add_argument("--source", choices=("overpass", "osm_api", "geofabrik"), default="overpass")
+    parser.add_argument("--source", choices=("overpass", "osm_api", "geofabrik"), default="geofabrik")
     parser.add_argument("--osm-api-url", default=DEFAULT_OSM_API_URL, help="Official OSM map API URL for small fallback tiles.")
     parser.add_argument("--pbf-url", default=DEFAULT_GEOFABRIK_URL, help="Geofabrik PBF URL.")
     parser.add_argument("--pbf-file", type=Path, default=DEFAULT_PBF_FILE, help="Local PBF cache path.")
@@ -242,9 +310,10 @@ def main():
     print(f"Extracting OSM pedestrian ways for bbox: {args.bbox}")
     failures = []
     pbf_size = None
+    invalid_input_ways = 0
     tiles = []
     if args.source == "geofabrik":
-        features, pbf_size = extract_geofabrik(args.bbox, args.pbf_url, args.pbf_file)
+        features, pbf_size, invalid_input_ways = extract_geofabrik(args.bbox, args.pbf_url, args.pbf_file)
     else:
         tiles = list(bbox_tiles(args.bbox, args.tile_size))
         print(f"Tiles to process: {len(tiles)}")
@@ -266,6 +335,7 @@ def main():
         features = [feature for feature in features if feature]
         features.sort(key=lambda feature: feature["id"])
 
+    validation = validate_features(features, args.bbox)
     backup = backup_output()
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     output = {
@@ -284,12 +354,17 @@ def main():
             "tiles_failed": len(failures),
             "failed_tiles": failures,
             "unique_osm_ways": len(features),
+            "validation": validation,
+            "invalid_input_ways_skipped": invalid_input_ways,
         },
     }
     OUTPUT_FILE.write_text(json.dumps(output, indent=2), encoding="utf-8")
+    report_file = OUTPUT_DIR / "osm_coverage_report.json"
+    report_file.write_text(json.dumps({**validation, "source": args.source, "pbf_url": args.pbf_url if args.source == "geofabrik" else None, "pbf_size_bytes": pbf_size, "invalid_input_ways_skipped": invalid_input_ways, "tiles_processed": len(tiles), "tiles_failed": len(failures)}, indent=2), encoding="utf-8")
     print(f"Unique pedestrian ways: {len(features)}")
     print(f"Tiles failed: {len(failures)}")
     print(f"GeoJSON saved to: {OUTPUT_FILE.resolve()}")
+    print(f"Validation report saved to: {report_file.resolve()}")
     if backup:
         print(f"Previous GeoJSON backed up to: {backup.resolve()}")
 
