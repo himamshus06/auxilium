@@ -1,11 +1,18 @@
 import json
+import os
 import tempfile
 import unittest
-from pathlib import Path
-
 from datetime import date, datetime, timezone
+from pathlib import Path
+from unittest import mock
 
-from backend.community import firestore_to_json, load_trusted_community_reports
+from backend.community import (
+    _firebase_modules,
+    firebase_admin_config_status,
+    firestore_to_json,
+    load_firebase_admin_reports,
+    load_trusted_community_reports,
+)
 
 
 class CommunityTrustTests(unittest.TestCase):
@@ -56,6 +63,91 @@ class CommunityTrustTests(unittest.TestCase):
         self.assertEqual(reports, [])
         self.assertEqual(source, "unavailable")
         self.assertTrue(warning)
+
+
+class FirebaseAdminInitTests(unittest.TestCase):
+    _ENV_KEYS = (
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "FIREBASE_ADMIN_PROJECT_ID",
+        "GOOGLE_CLOUD_PROJECT",
+        "GCLOUD_PROJECT",
+        "FIREBASE_SERVICE_ACCOUNT_JSON",
+        "FIREBASE_ADMIN_CLIENT_EMAIL",
+        "FIREBASE_ADMIN_PRIVATE_KEY",
+        "APPDATA",
+        "CLOUDSDK_CONFIG",
+    )
+
+    def _clean_env(self, **overrides):
+        cleaned = {key: "" for key in self._ENV_KEYS}
+        cleaned.update(overrides)
+        return mock.patch.dict(os.environ, cleaned, clear=False)
+
+    def test_missing_credentials_reports_clear_error(self):
+        with tempfile.TemporaryDirectory() as tmpdir, self._clean_env(CLOUDSDK_CONFIG=tmpdir):
+            status = firebase_admin_config_status()
+            reports, configured, error = load_firebase_admin_reports()
+        self.assertFalse(status["credentials_configured"])
+        self.assertEqual(reports, [])
+        self.assertFalse(configured)
+        self.assertIn("Firebase Admin credentials are not configured", error)
+
+    def test_missing_credential_file_reports_clear_error(self):
+        with self._clean_env(
+            GOOGLE_APPLICATION_CREDENTIALS="/nonexistent/service-account.json",
+            FIREBASE_ADMIN_PROJECT_ID="auxilium-d1311",
+        ):
+            reports, configured, error = load_firebase_admin_reports()
+        self.assertEqual(reports, [])
+        self.assertFalse(configured)
+        self.assertIn("not found", error)
+
+    def test_invalid_inline_json_reports_clear_error(self):
+        with self._clean_env(FIREBASE_SERVICE_ACCOUNT_JSON="{not-json"):
+            status = firebase_admin_config_status()
+            reports, configured, error = load_firebase_admin_reports()
+        self.assertFalse(status["inline_credentials_configured"])
+        self.assertEqual(reports, [])
+        self.assertFalse(configured)
+        self.assertIn("not valid JSON", error)
+
+    def test_split_env_vars_configure_inline_credentials(self):
+        with self._clean_env(
+            FIREBASE_ADMIN_PROJECT_ID="auxilium-d1311",
+            FIREBASE_ADMIN_CLIENT_EMAIL="bot@auxilium-d1311.iam.gserviceaccount.com",
+            FIREBASE_ADMIN_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----\\nABC\\n-----END PRIVATE KEY-----\\n",
+        ):
+            status = firebase_admin_config_status()
+        self.assertTrue(status["inline_credentials_configured"])
+        self.assertTrue(status["credentials_configured"])
+        self.assertIsNone(status["inline_credentials_error"])
+
+    def test_project_mismatch_is_rejected(self):
+        with self._clean_env(
+            FIREBASE_ADMIN_PROJECT_ID="wrong-project",
+            FIREBASE_SERVICE_ACCOUNT_JSON=json.dumps({
+                "type": "service_account",
+                "project_id": "wrong-project",
+                "client_email": "bot@wrong-project.iam.gserviceaccount.com",
+                "private_key": "-----BEGIN PRIVATE KEY-----\nABC\n-----END PRIVATE KEY-----\n",
+            }),
+        ):
+            reports, configured, error = load_firebase_admin_reports()
+        self.assertEqual(reports, [])
+        self.assertFalse(configured)
+        self.assertIn("does not match auxilium-d1311", error)
+
+    def test_repeated_calls_reuse_existing_firebase_app(self):
+        fake_app = object()
+        with mock.patch("firebase_admin.get_app", return_value=fake_app) as get_app_mock, mock.patch(
+            "firebase_admin.initialize_app"
+        ) as init_app_mock:
+            _, _, app1 = _firebase_modules()
+            _, _, app2 = _firebase_modules()
+        self.assertIs(app1, fake_app)
+        self.assertIs(app2, fake_app)
+        self.assertEqual(get_app_mock.call_count, 2)
+        init_app_mock.assert_not_called()
 
 
 if __name__ == "__main__":
