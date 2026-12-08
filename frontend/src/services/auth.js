@@ -1,4 +1,4 @@
-import { GoogleAuthProvider, browserLocalPersistence, onAuthStateChanged, setPersistence, signInWithPopup, signOut, updateProfile } from "firebase/auth";
+import { GoogleAuthProvider, browserLocalPersistence, getIdTokenResult, onAuthStateChanged, setPersistence, signInWithPopup, signOut, updateProfile } from "firebase/auth";
 import { doc, getDoc, serverTimestamp, setDoc } from "firebase/firestore";
 import { auth, db, firebaseConfigured } from "../lib/firebase";
 
@@ -20,7 +20,9 @@ export function observeSession(callback, onError) {
 export async function signInWithGoogle() {
   requireAuth();
   await authPersistenceReady;
-  await signInWithPopup(auth, new GoogleAuthProvider());
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: "select_account" });
+  await signInWithPopup(auth, provider);
 }
 
 export function createAppUser(firebaseUser, profile = {}) {
@@ -33,7 +35,16 @@ export function createAppUser(firebaseUser, profile = {}) {
     emergencyContactName: profile.emergencyContactName || "",
     emergencyContactPhone: profile.emergencyContactPhone || "",
     bloodGroup: profile.bloodGroup || "",
+    role: "user",
   };
+}
+
+export async function loadUserRole(firebaseUser) {
+  requireAuth();
+  const token = await getIdTokenResult(firebaseUser);
+  if (token.claims.admin === true) return "admin";
+  if (token.claims.reviewer === true) return "reviewer";
+  return "user";
 }
 
 export async function loadUserProfile(firebaseUser) {
@@ -53,9 +64,9 @@ export async function loadUserProfile(firebaseUser) {
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     }, { merge: true });
-    return profile;
+    return { ...profile, role: await loadUserRole(firebaseUser) };
   }
-  return createAppUser(firebaseUser, snapshot.data());
+  return { ...createAppUser(firebaseUser, snapshot.data()), role: await loadUserRole(firebaseUser) };
 }
 
 export async function saveUserProfile(user) {

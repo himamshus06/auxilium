@@ -1,11 +1,14 @@
-import { useEffect, useState } from "react";
-import MapView from "./components/MapView";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { firebaseConfigured } from "./lib/firebase";
-import { createAppUser, loadUserProfile, logOut, observeSession, saveUserProfile, signInWithGoogle } from "./services/auth";
+import { createAppUser, loadUserProfile, loadUserRole, logOut, observeSession, saveUserProfile, signInWithGoogle } from "./services/auth";
+
+const MapView = lazy(() => import("./components/MapView"));
+const AdminDashboard = lazy(() => import("./components/AdminDashboard"));
+const localDemoUser = { id: "demo-user", name: "Demo user", email: "demo@auxilium.local", accessibilityProfile: "general", phoneNumber: "", emergencyContactName: "", emergencyContactPhone: "", bloodGroup: "", role: "user" };
 
 function App() {
-  const [user, setUser] = useState(null);
-  const [authLoading, setAuthLoading] = useState(true);
+  const [user, setUser] = useState(() => firebaseConfigured ? null : localDemoUser);
+  const [authLoading, setAuthLoading] = useState(firebaseConfigured);
   const [authError, setAuthError] = useState("");
   const [profilePage, setProfilePage] = useState(false);
   const [profileEditing, setProfileEditing] = useState(false);
@@ -13,24 +16,27 @@ function App() {
   const [profileError, setProfileError] = useState("");
   const [mobileControlsOpen, setMobileControlsOpen] = useState(false);
   const [mobileTab, setMobileTab] = useState("accessibility");
+  const [adminPage, setAdminPage] = useState(false);
 
   useEffect(() => {
-    if (!firebaseConfigured) {
-      setUser({ id: "demo-user", name: "Demo reviewer", email: "demo@auxilium.local", accessibilityProfile: "general", phoneNumber: "", emergencyContactName: "", emergencyContactPhone: "", bloodGroup: "" });
-      setAuthLoading(false);
-      return undefined;
-    }
+    if (!firebaseConfigured) return undefined;
     return observeSession(async (firebaseUser) => {
       if (!firebaseUser) {
         setUser(null);
         setAuthLoading(false);
         return;
       }
-      setUser(createAppUser(firebaseUser));
+      let role = "user";
+      try {
+        role = await loadUserRole(firebaseUser);
+      } catch {
+        setAuthError("Signed in, but reviewer authorization could not be checked. Continuing as a regular user.");
+      }
+      setUser({ ...createAppUser(firebaseUser), role });
       setAuthLoading(false);
       try {
         const profile = await loadUserProfile(firebaseUser);
-        if (profile) setUser((currentUser) => currentUser?.id === profile.id ? profile : currentUser);
+        if (profile) setUser((currentUser) => currentUser?.id === profile.id ? { ...currentUser, ...profile } : currentUser);
       } catch {
         setAuthError("Signed in successfully. Cloud profile sync is unavailable right now.");
       }
@@ -84,6 +90,11 @@ function App() {
     setUser(null);
   }
 
+  function openLocalDemo() {
+    setAuthError("");
+    setUser(localDemoUser);
+  }
+
   async function saveProfileAndReturn() {
     const saved = await saveUser(user);
     if (saved) {
@@ -104,8 +115,8 @@ function App() {
         {authError && <p className="form-error" role="alert">{authError}</p>}
         {!firebaseConfigured && <p className="form-error" role="alert">Firebase is not configured; local demo mode is available on this device.</p>}
         <button className="google-button" type="button" onClick={handleGoogleSignIn} disabled={!firebaseConfigured}>Continue with Google</button>
-        {!firebaseConfigured && <button className="primary-button" type="button" onClick={() => setUser({ id: "demo-user", name: "Demo reviewer", email: "demo@auxilium.local", accessibilityProfile: "general", phoneNumber: "", emergencyContactName: "", emergencyContactPhone: "", bloodGroup: "" })}>Open local demo</button>}
-        <p className="local-note">Your account and mobility profile are stored securely through Firebase.</p>
+        <button className="primary-button" type="button" onClick={openLocalDemo}>Open local demo</button>
+        <p className="local-note">Google accounts and mobility profiles are stored securely through Firebase. Local demo mode uses this browser only.</p>
       </section>
       <aside className="auth-aside"><p>Accessible journeys begin with a route that considers you.</p></aside>
     </main>;
@@ -156,12 +167,18 @@ function App() {
     </main>;
   }
 
+  if (adminPage && user.role === "admin") {
+    return <Suspense fallback={<main className="auth-page"><section className="auth-panel"><p>Loading administrator dashboard…</p></section></main>}><AdminDashboard onClose={() => setAdminPage(false)} /></Suspense>;
+  }
+
   return <main className="map-page">
-      <MapView profile={user.accessibilityProfile} onRouteChange={setRouteDetails} />
+      <Suspense fallback={<div className="map-loading" role="status">Loading the accessibility map…</div>}>
+        <MapView profile={user.accessibilityProfile} canReview={user.role === "reviewer" || user.role === "admin"} onRouteChange={setRouteDetails} />
+      </Suspense>
     <header className="top-bar">
       <div className="brand"><span>AUXILIUM</span><small>Accessible routing</small></div>
       <div className="map-search" aria-label="Route instructions">Select a start point, then select a destination on the map.</div>
-      <button className="account-button" type="button" onClick={() => setProfilePage(true)}>{user.name}</button>
+      <div className="top-actions"><button className="account-button" type="button" onClick={() => setProfilePage(true)}>{user.name}</button>{user.role === "admin" && <button className="account-button admin-button" type="button" onClick={() => setAdminPage(true)}>Admin</button>}</div>
     </header>
     <section className="route-panel" aria-label="Route settings">
       <p className="eyebrow">Route preferences</p><h1>Plan your way</h1>
@@ -171,7 +188,7 @@ function App() {
           <button key={value} className={user.accessibilityProfile === value ? "preference active" : "preference"} type="button" onClick={() => saveUser({ ...user, accessibilityProfile: value })}>{label}</button>,
         )}
       </div>
-      <div className="route-summary"><span>Accessibility score</span><strong>{score}<small>/100</small></strong>{routeDetails ? <><p>{(routeDetails.distance / 1000).toFixed(2)} km · {Math.round(routeDetails.duration / 60)} min</p>{routeDetails.warnings?.map((warning) => <p className="route-warning" key={warning}>{warning}</p>)}</> : <p>Choose two points to see a route.</p>}</div>
+      <div className="route-summary"><span>Accessibility score</span><strong>{score}<small>/100</small></strong>{routeDetails ? <><p>{(routeDetails.distance / 1000).toFixed(2)} km · {Math.round(routeDetails.duration / 60)} min</p>{routeDetails.communityAlerts?.length > 0 && <p className="route-warning">Community update affects this route. The clearest alternative is shown first.</p>}{routeDetails.warnings?.map((warning) => <p className="route-warning" key={warning}>{warning}</p>)}</> : <p>Choose two points to see a route.</p>}</div>
     </section>
     <div className="map-hint">Click once for your start. Click again for your destination.</div>
     <div className="mobile-controls">
@@ -191,7 +208,7 @@ function App() {
           <p className="sheet-copy">Routes are ranked using mapped conditions and clearly marked evidence.</p>
         </div> : <div className="mobile-tab-content route-tab-content">
           <span>Accessibility score</span><strong>{score}<small>/100</small></strong>
-          {routeDetails ? <><p>{(routeDetails.distance / 1000).toFixed(2)} km · {Math.round(routeDetails.duration / 60)} min</p>{routeDetails.warnings?.map((warning) => <p className="route-warning" key={warning}>{warning}</p>)}</> : <p>Choose two points on the map to see route details.</p>}
+          {routeDetails ? <><p>{(routeDetails.distance / 1000).toFixed(2)} km · {Math.round(routeDetails.duration / 60)} min</p>{routeDetails.communityAlerts?.length > 0 && <p className="route-warning">A community update affects this route; an alternative is shown first.</p>}{routeDetails.warnings?.map((warning) => <p className="route-warning" key={warning}>{warning}</p>)}</> : <p>Choose two points on the map to see route details.</p>}
         </div>}
       </section>}
       <button className="mobile-control-toggle" type="button" onClick={() => setMobileControlsOpen((open) => !open)} aria-expanded={mobileControlsOpen}>{mobileControlsOpen ? "Close controls" : "Control center"}</button>

@@ -1,0 +1,87 @@
+import { useEffect, useState } from "react";
+import { loadAdminReports, moderateAdminReport } from "../services/admin";
+
+function dateLabel(value) {
+  if (!value) return "Date unavailable";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "Date unavailable" : date.toLocaleString();
+}
+
+export default function AdminDashboard({ onClose }) {
+  const [reports, setReports] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [busyId, setBusyId] = useState("");
+
+  async function refresh() {
+    setLoading(true);
+    setError("");
+    try {
+      const payload = await loadAdminReports();
+      setReports(Array.isArray(payload.reports) ? payload.reports : []);
+    } catch (requestError) {
+      setError(requestError.message);
+    } finally { setLoading(false); }
+  }
+
+  useEffect(() => {
+    let active = true;
+    loadAdminReports().then((payload) => {
+      if (active) setReports(Array.isArray(payload.reports) ? payload.reports : []);
+    }).catch((requestError) => {
+      if (active) setError(requestError.message);
+    }).finally(() => {
+      if (active) setLoading(false);
+    });
+    return () => { active = false; };
+  }, []);
+
+  async function moderate(report, decision) {
+    let rejectionReason = "";
+    if (decision === "reject") {
+      rejectionReason = window.prompt("Rejection reason:", "") || "";
+    }
+    const action = decision === "approve" ? "approve" : "reject";
+    if (!window.confirm(`Confirm ${action} this report?`)) return;
+    setBusyId(report.id);
+    setError("");
+    try {
+      await moderateAdminReport(report.id, decision, rejectionReason);
+      setNotice(`Report ${decision === "approve" ? "approved" : "rejected"} successfully.`);
+      await refresh();
+    } catch (requestError) { setError(requestError.message); } finally { setBusyId(""); }
+  }
+
+  const pending = reports.filter((report) => report.status === "pending");
+  const approved = reports.filter((report) => report.status === "published" || report.status === "verified");
+  const rejected = reports.filter((report) => report.status === "rejected");
+  const reviewed = reports.filter((report) => report.status !== "pending");
+  return <main className="admin-page">
+    <header className="profile-page-header">
+      <button className="text-button" type="button" onClick={onClose}>← Back to map</button>
+      <div className="brand"><span>AUXILIUM</span><small>Administrator moderation</small></div>
+      <button className="secondary-button profile-logout" type="button" onClick={refresh}>Refresh</button>
+    </header>
+    <section className="admin-content">
+      <p className="eyebrow">Protected administrator area</p>
+      <h1>Community reports</h1>
+      <p className="profile-page-intro">Only reports approved here are available to the public map and trusted routing service.</p>
+      {error && <p className="form-error" role="alert">{error}</p>}
+      {notice && <p className="admin-notice" role="status">{notice}</p>}
+      {loading ? <p>Loading reports…</p> : <>
+        <div className="admin-overview" aria-label="Moderation overview"><div><span>Pending</span><strong>{pending.length}</strong></div><div><span>Approved</span><strong>{approved.length}</strong></div><div><span>Rejected</span><strong>{rejected.length}</strong></div><div><span>Reviewed</span><strong>{reviewed.length}</strong></div></div>
+        <h2>Pending ({pending.length})</h2>
+        <div className="admin-report-list">{pending.length ? pending.map((report) => <article className="admin-report" key={report.id}>
+          <div className="admin-report-heading"><h3>{report.title || "Community report"}</h3><span>{report.severity}</span></div>
+          <p>{report.details || "No description"}</p>
+          <small>{report.type || "other"} · submitted {dateLabel(report.createdAt)} · {Number(report.latitude).toFixed(6)}, {Number(report.longitude).toFixed(6)} · <a href={`https://www.openstreetmap.org/?mlat=${encodeURIComponent(report.latitude)}&mlon=${encodeURIComponent(report.longitude)}#map=18/${encodeURIComponent(report.latitude)}/${encodeURIComponent(report.longitude)}`} target="_blank" rel="noreferrer">Open location</a></small>
+          {report.photos?.length ? <div className="admin-photo-section"><strong>Photo evidence ({report.photos.length})</strong><div className="admin-photo-grid">{report.photos.map((photo, index) => photo.url ? <a href={photo.url} target="_blank" rel="noreferrer" key={photo.storagePath || index}><img src={photo.url} alt={photo.originalName || `Report evidence ${index + 1}`} /></a> : <span className="admin-photo-error" key={photo.storagePath || index}>{photo.error || "Photo is unavailable."}</span>)}</div></div> : <p className="admin-no-photo">No photo attachments.</p>}
+          <div className="admin-report-actions"><button className="primary-button" type="button" disabled={busyId === report.id} onClick={() => moderate(report, "approve")}>Approve</button><button className="secondary-button" type="button" disabled={busyId === report.id} onClick={() => moderate(report, "reject")}>Reject</button></div>
+        </article>) : <p>No pending reports.</p>}</div>
+        <h2>Review history ({reviewed.length})</h2>
+        <div className="admin-report-list">{reviewed.map((report) => <article className="admin-report history" key={report.id}><div className="admin-report-heading"><h3>{report.title || "Community report"}</h3><span>{report.status}</span></div><p>{report.rejectionReason || "Reviewed report"}</p><small>Reviewed {dateLabel(report.reviewedAt)} · reviewer recorded server-side</small></article>)}</div>
+      </>}
+    </section>
+  </main>;
+}

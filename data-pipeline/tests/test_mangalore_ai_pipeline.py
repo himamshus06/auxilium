@@ -117,6 +117,21 @@ class MangalorePipelineTests(unittest.TestCase):
         self.assertEqual(pipeline.make_ai_features({"image_id": "1", "longitude": 74.81, "latitude": 12.90}, [], []), [])
         self.assertTrue(pipeline.is_quota_error(Exception("429 resource exhausted")))
 
+    def test_legacy_ingest_writes_are_explicitly_opt_in(self):
+        import ingest_mapillary
+        self.assertFalse(ingest_mapillary.legacy_write_enabled(False, False))
+        self.assertFalse(ingest_mapillary.legacy_write_enabled(True, True))
+        self.assertTrue(ingest_mapillary.legacy_write_enabled(False, True))
+
+    def test_failed_images_stop_at_configured_retry_limit_and_quota_stays_blocked(self):
+        inventory = {"images": [
+            {"image_id": "retry", "ai_status": "failed", "analysis_attempts": 3, "thumbnail_url": "url", "longitude": 74.81, "latitude": 12.90},
+            {"image_id": "retryable", "ai_status": "failed", "analysis_attempts": 2, "thumbnail_url": "url", "longitude": 74.81, "latitude": 12.90},
+            {"image_id": "quota", "ai_status": "quota_blocked", "analysis_attempts": 1, "thumbnail_url": "url", "longitude": 74.81, "latitude": 12.90},
+        ]}
+        self.assertEqual([item["image_id"] for item in pipeline.image_candidates(inventory, max_attempts=3)], ["retryable"])
+        self.assertEqual([item["image_id"] for item in pipeline.image_candidates(inventory, retry_quota_blocked=True, max_attempts=3)], ["retryable", "quota"])
+
     def test_coverage_report_distinguishes_pending_and_zero_findings(self):
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
@@ -136,6 +151,42 @@ class MangalorePipelineTests(unittest.TestCase):
             self.assertEqual(report["images_pending"], 1)
             self.assertEqual(report["images_blocked_by_quota"], 1)
             self.assertEqual(report["analysis_completion_percentage"], 33.33)
+
+    def test_coverage_report_separates_images_and_mixed_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            inventory_path = directory / "inventory.json"
+            evidence_path = directory / "evidence.json"
+            report_path = directory / "coverage.json"
+            queue_path = directory / "accessibility_review_queue.csv"
+            decisions_path = directory / "decisions.json"
+            inventory_path.write_text(json.dumps({"bbox": list(pipeline.BBOX), "images": [
+                {"image_id": "a", "ai_status": "analyzed", "findings_count": 1},
+                {"image_id": "b", "ai_status": "analyzed", "findings_count": 0},
+                {"image_id": "c", "ai_status": "pending"},
+            ]}), encoding="utf-8")
+            evidence_path.write_text(json.dumps({"features": [
+                {"id": "g", "properties": {"source": "gemini_ai", "feature_name": "obstacle", "predicted_value": "present", "confidence": 0.8}},
+                {"id": "m", "properties": {"source": "mapillary", "evidence_type": "construction"}},
+            ]}), encoding="utf-8")
+            queue_path.write_text("evidence_id,evidence_source,reviewer_decision\ng,gemini_ai,pending\nm,mapillary,confirmed\n", encoding="utf-8")
+            original_output, original_queue, original_evidence, original_decisions = pipeline.OUTPUT_DIR, pipeline.COVERAGE_REPORT, pipeline.EVIDENCE_FILE, __import__('accessibility_quality').REVIEW_DECISIONS
+            import accessibility_quality as quality
+            try:
+                pipeline.OUTPUT_DIR = directory
+                pipeline.COVERAGE_REPORT = report_path
+                pipeline.EVIDENCE_FILE = evidence_path
+                quality.REVIEW_DECISIONS = decisions_path
+                report = pipeline.coverage_report(inventory_path)
+            finally:
+                pipeline.OUTPUT_DIR, pipeline.COVERAGE_REPORT, pipeline.EVIDENCE_FILE = original_output, original_queue, original_evidence
+                quality.REVIEW_DECISIONS = original_decisions
+            self.assertEqual(report["total_gemini_observations"], 1)
+            self.assertEqual(report["total_mapillary_detections"], 1)
+            self.assertEqual(report["total_canonical_evidence_features"], 2)
+            self.assertEqual(report["total_human_review_queue_records"], 2)
+            self.assertEqual(report["pending_gemini_reviews"], 1)
+            self.assertEqual(report["reviewed_mapillary_detections"], 1)
 
 
 if __name__ == "__main__":

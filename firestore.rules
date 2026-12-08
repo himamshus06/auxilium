@@ -2,10 +2,61 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
     match /users/{userId} {
-      allow read, write: if request.auth != null && request.auth.uid == userId;
-      match /evidenceReviews/{evidenceId} {
-        allow read, write: if request.auth != null && request.auth.uid == userId;
-      }
+      allow read: if request.auth != null && request.auth.uid == userId;
+      allow create: if request.auth != null
+        && request.auth.uid == userId
+        && request.resource.data.keys().hasOnly(['name', 'email', 'accessibilityProfile', 'phoneNumber', 'emergencyContactName', 'emergencyContactPhone', 'bloodGroup', 'createdAt', 'updatedAt']);
+      allow update: if request.auth != null
+        && request.auth.uid == userId
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'email', 'accessibilityProfile', 'phoneNumber', 'emergencyContactName', 'emergencyContactPhone', 'bloodGroup', 'updatedAt']);
+    }
+    match /evidenceReviews/{evidenceId} {
+      allow read: if request.auth != null
+        && (request.auth.token.reviewer == true || request.auth.token.admin == true);
+      allow create, update: if request.auth != null
+        && (request.auth.token.reviewer == true || request.auth.token.admin == true)
+        && request.resource.data.reviewerId == request.auth.uid
+        && request.resource.data.status in ['pending', 'confirmed', 'rejected', 'needs_more_evidence', 'corrected'];
+      allow delete: if request.auth != null && request.auth.token.admin == true;
+    }
+    match /communityReports/{reportId} {
+      // Public clients can only read already moderated reports. Owners and
+      // authorized reviewers may read their private workflow records.
+      allow read: if (resource.data.status in ['published', 'verified'])
+        || (request.auth != null && (
+          resource.data.createdBy == request.auth.uid
+          || request.auth.token.reviewer == true
+          || request.auth.token.admin == true
+        ));
+      allow create: if request.auth != null
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.status == 'pending'
+        && request.resource.data.type in ['construction', 'blocked', 'surface_hazard', 'missing_accessibility', 'other']
+        && request.resource.data.severity in ['low', 'medium', 'high']
+        && request.resource.data.latitude is number
+        && request.resource.data.longitude is number
+        && request.resource.data.latitude >= 12.80
+        && request.resource.data.latitude <= 13.00
+        && request.resource.data.longitude >= 74.78
+        && request.resource.data.longitude <= 75.05;
+      // Submission and moderation are server-owned workflows. The Admin SDK
+      // writes these fields after verifying the ID token and custom claim.
+      allow update: if false;
+      allow delete: if request.auth != null
+        && resource.data.createdBy == request.auth.uid
+        && resource.data.status == 'pending';
+    }
+    match /routeRequests/{requestId} {
+      allow create: if request.auth != null
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.status == 'pending'
+        && request.resource.data.start.latitude is number
+        && request.resource.data.start.longitude is number
+        && request.resource.data.destination.latitude is number
+        && request.resource.data.destination.longitude is number;
+      allow read: if request.auth != null && resource.data.createdBy == request.auth.uid;
+      allow update, delete: if request.auth != null
+        && resource.data.createdBy == request.auth.uid;
     }
     match /{document=**} {
       allow read, write: if false;

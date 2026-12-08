@@ -1,10 +1,10 @@
 {
-  "generated_at": "2026-11-23T16:37:55.485550+00:00",
-  "evidence_file": "/home/himamshus06/Desktop/aux/auxilium/data-pipeline/output/mangalore_mapillary_accessibility.geojson",
-  "osm_file": "/home/himamshus06/Desktop/aux/auxilium/data-pipeline/output/pedestrian_paths.geojson",
+  "generated_at": "2026-12-07T15:09:34.602046+00:00",
+  "evidence_file": "D:\\AUXILIUM\\data-pipeline\\output\\mangalore_mapillary_accessibility.geojson",
+  "osm_file": "D:\\AUXILIUM\\data-pipeline\\output\\pedestrian_paths.geojson",
   "threshold_m": 50.0,
   "total_accessibility_observations": 28,
-  "total_osm_paths_considered": 9480,
+  "total_osm_paths_considered": 8572,
   "matched_within_10m": 7,
   "matched_within_25m": 7,
   "matched_within_50m": 21,
@@ -329,5 +329,5 @@
       "matched_path_id": null
     }
   ],
-  "status": "current_dataset"
+  "status": "provisional_until_full_city_osm_dataset_is_available"
 }

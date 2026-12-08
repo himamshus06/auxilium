@@ -16,6 +16,7 @@ from accessibility_quality import (
     EVIDENCE_FILE,
     MATCH_THRESHOLD_METERS,
     build_matching_report,
+    load_decisions,
     nearest_path,
     read_json,
     synchronize_review_artifacts,
@@ -40,6 +41,7 @@ OSM_FILE = OUTPUT_DIR / "pedestrian_paths.geojson"
 FRONTEND_EVIDENCE_FILE = Path(__file__).resolve().parents[1] / "frontend/public/data/mangalore_mapillary_accessibility.geojson"
 USER_AGENT = "AUXILIUM-AccessibilityResearch/1.0"
 TRANSIENT_MARKERS = ("429", "408", "500", "502", "503", "504", "timeout", "temporarily", "unavailable", "connection")
+DEFAULT_MAX_IMAGE_ATTEMPTS = 3
 
 
 def utc_now():
@@ -260,7 +262,8 @@ def discover_inventory(token, inventory_path=INVENTORY_FILE):
     return inventory
 
 
-def image_candidates(inventory, include_detection_filter=False):
+def image_candidates(inventory, include_detection_filter=False, retry_quota_blocked=False, max_attempts=None):
+    max_attempts = max_attempts or int(os.getenv("AUXILIUM_MAX_IMAGE_ATTEMPTS", str(DEFAULT_MAX_IMAGE_ATTEMPTS)))
     candidates = []
     for image in inventory.get("images", []):
         status = image.get("ai_status", "pending")
@@ -270,7 +273,12 @@ def image_candidates(inventory, include_detection_filter=False):
             status = "pending"
         if status == "analyzed":
             continue
-        if status in {"quota_blocked", "skipped_with_reason"}:
+        if status == "quota_blocked" and not retry_quota_blocked:
+            continue
+        if status == "skipped_with_reason":
+            continue
+        attempts = int(image.get("analysis_attempts", 0) or 0)
+        if status == "failed" and attempts >= max_attempts:
             continue
         if not image.get("thumbnail_url"):
             image["ai_status"] = "skipped_with_reason"
@@ -356,9 +364,9 @@ def update_evidence_metadata(evidence):
     metadata["ai_images_analyzed"] = len(ai_image_ids)
 
 
-def analyze_batch(inventory_path=INVENTORY_FILE, batch_size=1, include_detection_filter=False, dry_run=False):
+def analyze_batch(inventory_path=INVENTORY_FILE, batch_size=1, include_detection_filter=False, dry_run=False, retry_quota_blocked=False, max_attempts=None):
     inventory = merge_existing_statuses(load_inventory(inventory_path))
-    candidates = image_candidates(inventory, include_detection_filter)
+    candidates = image_candidates(inventory, include_detection_filter, retry_quota_blocked, max_attempts)
     print(f"Images in inventory: {len(inventory.get('images', []))}")
     print(f"Eligible pending images: {len(candidates)}")
     if dry_run:
@@ -374,13 +382,18 @@ def analyze_batch(inventory_path=INVENTORY_FILE, batch_size=1, include_detection
     model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
     if not api_key:
         raise SystemExit("GEMINI_API_KEY is required for analysis.")
-    from google import genai
-    client = genai.Client(api_key=api_key)
-    client.models.get(model=model)
+    try:
+        from google import genai
+        client = genai.Client(api_key=api_key)
+        client.models.get(model=model)
+    except Exception as error:
+        print(f"Gemini preflight failed; no images were analysed and canonical data was not changed: {error}")
+        return {"analyzed": 0, "failed": 0, "quota_blocked": 0, "dry_run": False, "preflight_error": str(error)}
     backup = backup_evidence() if selected else None
     analyzed = failed = quota_blocked = 0
     for image in selected:
         image["ai_status"] = "processing"
+        image["analysis_attempts"] = int(image.get("analysis_attempts", 0) or 0) + 1
         image["last_processing_attempt"] = utc_now()
         image["failure_reason"] = None
         atomic_write_json(inventory_path, inventory)
@@ -416,14 +429,27 @@ def coverage_report(inventory_path=INVENTORY_FILE):
     evidence = read_json(EVIDENCE_FILE) if EVIDENCE_FILE.exists() else {"features": []}
     images = inventory.get("images", [])
     statuses = Counter(image.get("ai_status", "pending") for image in images)
-    findings = [feature for feature in evidence.get("features", []) if feature.get("properties", {}).get("source") == "gemini_ai"]
-    image_findings = Counter(str(feature.get("properties", {}).get("mapillary_image_id")) for feature in findings)
+    all_features = evidence.get("features", [])
+    findings = [feature for feature in all_features if feature.get("properties", {}).get("source") == "gemini_ai"]
+    detections = [feature for feature in all_features if feature.get("properties", {}).get("source") == "mapillary"]
     analyzed = statuses.get("analyzed", 0)
     eligible = sum(image.get("ai_status") not in {"skipped_with_reason"} for image in images)
-    reviewed_count = 0
-    if (OUTPUT_DIR / "accessibility_review_queue.csv").exists():
-        with (OUTPUT_DIR / "accessibility_review_queue.csv").open(newline="", encoding="utf-8") as handle:
-            reviewed_count = sum(1 for row in csv.DictReader(handle) if row.get("reviewer_decision") not in {"", "pending"})
+    queue_rows = []
+    queue_path = OUTPUT_DIR / "accessibility_review_queue.csv"
+    if queue_path.exists():
+        with queue_path.open(newline="", encoding="utf-8") as handle:
+            queue_rows = list(csv.DictReader(handle))
+    decisions = load_decisions()
+    queue_by_id = {row.get("evidence_id"): row for row in queue_rows}
+    reviewed_by_source = Counter()
+    pending_by_source = Counter()
+    for evidence_id, row in queue_by_id.items():
+        source = row.get("evidence_source", "unknown")
+        decision = decisions.get(evidence_id, row).get("reviewer_decision", "pending")
+        if decision and decision != "pending":
+            reviewed_by_source[source] += 1
+        else:
+            pending_by_source[source] += 1
     report = {
         "bbox": inventory.get("bbox", list(BBOX)),
         "total_images_discovered": len(images),
@@ -432,6 +458,14 @@ def coverage_report(inventory_path=INVENTORY_FILE):
         "total_images_analyzed_successfully": analyzed,
         "images_analyzed_with_zero_findings": sum(image.get("findings_count", 0) == 0 for image in images if image.get("ai_status") == "analyzed"),
         "total_accessibility_observations": len(findings),
+        "total_gemini_observations": len(findings),
+        "total_mapillary_detections": len(detections),
+        "total_canonical_evidence_features": len(all_features),
+        "total_human_review_queue_records": len(queue_rows),
+        "pending_gemini_reviews": pending_by_source.get("gemini_ai", 0),
+        "reviewed_gemini_observations": reviewed_by_source.get("gemini_ai", 0),
+        "pending_mapillary_reviews": pending_by_source.get("mapillary", 0),
+        "reviewed_mapillary_detections": reviewed_by_source.get("mapillary", 0),
         "images_pending": statuses.get("pending", 0) + statuses.get("discovered", 0),
         "images_failed": statuses.get("failed", 0),
         "images_blocked_by_quota": statuses.get("quota_blocked", 0),
@@ -444,9 +478,10 @@ def coverage_report(inventory_path=INVENTORY_FILE):
             "max": max((feature.get("properties", {}).get("confidence", 0) for feature in findings), default=None),
             "mean": round(sum(feature.get("properties", {}).get("confidence", 0) for feature in findings) / len(findings), 3) if findings else None,
         },
-        "human_review_queue_count": len(findings),
-        "human_reviewed_count": reviewed_count,
-        "remaining_pending_review_count": max(0, len(findings) - reviewed_count),
+        "human_review_queue_count": len(queue_rows),
+        "human_reviewed_count": sum(reviewed_by_source.values()),
+        "remaining_pending_review_count": pending_by_source.get("gemini_ai", 0),
+        "max_image_analysis_attempts": int(os.getenv("AUXILIUM_MAX_IMAGE_ATTEMPTS", str(DEFAULT_MAX_IMAGE_ATTEMPTS))),
         "last_updated": utc_now(),
         "status_note": "Coverage is not complete until every eligible inventory image has a terminal analyzed, failed, quota_blocked, or skipped_with_reason status.",
     }
@@ -468,10 +503,12 @@ def main():
     analyze.add_argument("--batch-size", type=int, default=1)
     analyze.add_argument("--detection-filter", action="store_true")
     analyze.add_argument("--dry-run", action="store_true")
+    analyze.add_argument("--retry-quota-blocked", action="store_true", help="Explicitly make quota-blocked images eligible again.")
     resume = subparsers.add_parser("resume")
     resume.add_argument("--inventory", default=str(INVENTORY_FILE))
     resume.add_argument("--batch-size", type=int, default=1)
     resume.add_argument("--dry-run", action="store_true")
+    resume.add_argument("--retry-quota-blocked", action="store_true", help="Explicitly make quota-blocked images eligible again.")
     coverage = subparsers.add_parser("coverage")
     coverage.add_argument("--inventory", default=str(INVENTORY_FILE))
     args = parser.parse_args()
@@ -488,7 +525,13 @@ def main():
         candidates = image_candidates(inventory, args.detection_filter)
         print(json.dumps({"inventory_images": len(inventory.get("images", [])), "eligible_pending": len(candidates), "detection_filter": args.detection_filter}, indent=2))
     elif args.command in {"analyze", "resume"}:
-        result = analyze_batch(args.inventory, args.batch_size, getattr(args, "detection_filter", False), args.dry_run)
+        result = analyze_batch(
+            args.inventory,
+            args.batch_size,
+            getattr(args, "detection_filter", False),
+            args.dry_run,
+            getattr(args, "retry_quota_blocked", False),
+        )
         coverage_report(args.inventory)
         print(json.dumps(result, indent=2))
     else:

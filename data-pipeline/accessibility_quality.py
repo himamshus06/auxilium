@@ -216,28 +216,56 @@ def build_matching_report(evidence, osm):
 
 
 def load_decisions():
-    if not REVIEW_DECISIONS.exists():
-        return {}
-    data = read_json(REVIEW_DECISIONS)
-    return {item["evidence_id"]: item for item in data if item.get("evidence_id")}
+    if REVIEW_DECISIONS.exists():
+        data = read_json(REVIEW_DECISIONS)
+        return {item["evidence_id"]: item for item in data if item.get("evidence_id")}
+    legacy = {}
+    if REVIEW_QUEUE.exists():
+        with REVIEW_QUEUE.open(newline="", encoding="utf-8") as handle:
+            for item in csv.DictReader(handle):
+                evidence_id = item.get("evidence_id")
+                decision = item.get("reviewer_decision", "pending")
+                notes = item.get("reviewer_notes", "")
+                if evidence_id and (decision not in {"", "pending"} or notes):
+                    legacy[evidence_id] = item
+    if legacy:
+        print("Warning: migrating existing CSV review decisions to canonical JSON; direct CSV edits are not authoritative after this migration.")
+        write_json(REVIEW_DECISIONS, list(legacy.values()))
+    return legacy
+
+
+def backup_review_queue():
+    if not REVIEW_QUEUE.exists():
+        return None
+    backup = REVIEW_QUEUE.with_name(
+        f"{REVIEW_QUEUE.stem}.backup-{datetime.now().strftime('%Y%m%d-%H%M%S')}{REVIEW_QUEUE.suffix}"
+    )
+    backup.write_bytes(REVIEW_QUEUE.read_bytes())
+    return backup
 
 
 def write_review_queue(evidence, matching):
     matching_by_id = {item["evidence_id"]: item for item in matching.get("observations", [])}
     decisions = load_decisions()
     rows = []
+    seen_ids = set()
     for feature in evidence.get("features", []):
         properties = feature.get("properties", {})
         if properties.get("source") not in {"gemini_ai", "mapillary"}:
             continue
+        evidence_id = feature.get("id", "")
+        if evidence_id in seen_ids:
+            print(f"Warning: duplicate evidence ID {evidence_id} omitted from review queue.")
+            continue
+        seen_ids.add(evidence_id)
         coordinates = feature.get("geometry", {}).get("coordinates", [None, None])
-        match = matching_by_id.get(feature.get("id"), {})
-        previous = decisions.get(feature.get("id"), {})
+        match = matching_by_id.get(evidence_id, {})
+        previous = decisions.get(evidence_id, {})
         decision = previous.get("reviewer_decision", "pending")
         if decision not in REVIEW_DECISIONS_ALLOWED:
             decision = "pending"
         rows.append({
-            "evidence_id": feature.get("id", ""),
+            "evidence_id": evidence_id,
             "evidence_source": properties.get("source", ""),
             "mapillary_image_id": properties.get("mapillary_image_id", ""),
             "observation_category": properties.get("feature_name", properties.get("evidence_type", "other")),
@@ -253,6 +281,8 @@ def write_review_queue(evidence, matching):
             "reviewer_decision": decision,
             "reviewer_notes": previous.get("reviewer_notes", ""),
         })
+    backup_review_queue()
+    print("Warning: accessibility_review_queue.csv is derived; direct CSV edits are not authoritative. Use review-export to persist decisions.")
     with REVIEW_QUEUE.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=REVIEW_FIELDS, lineterminator="\n")
         writer.writeheader()
@@ -276,6 +306,7 @@ def export_reviewed(input_path, output_path):
         if feature.get("properties", {}).get("source") in {"gemini_ai", "mapillary"}
     }
     rows = []
+    exported_ids = set()
     with Path(input_path).open(newline="", encoding="utf-8") as handle:
         for row in csv.DictReader(handle):
             decision = row.get("reviewer_decision", "pending")
@@ -299,9 +330,14 @@ def export_reviewed(input_path, output_path):
             for field, expected in immutable_values.items():
                 if row.get(field, "") != expected:
                     raise ValueError(f"Immutable AI field changed for {row.get('evidence_id')}: {field}")
+            if row.get("evidence_id") in exported_ids:
+                raise ValueError(f"Duplicate evidence ID in review input: {row.get('evidence_id')}")
+            exported_ids.add(row.get("evidence_id"))
             rows.append(row)
+    decisions = load_decisions()
+    decisions.update({row["evidence_id"]: row for row in rows})
     write_json(output_path, {"exported_at": datetime.now(timezone.utc).isoformat(), "records": rows})
-    write_json(REVIEW_DECISIONS, rows)
+    write_json(REVIEW_DECISIONS, list(decisions.values()))
     return len(rows)
 
 

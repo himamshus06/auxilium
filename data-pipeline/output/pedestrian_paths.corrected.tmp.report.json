@@ -1,0 +1,43 @@
+{
+  "feature_count": 8572,
+  "unique_osm_way_ids": 8572,
+  "duplicate_osm_way_ids": 0,
+  "missing_required_property_count": 0,
+  "invalid_geometry_count": 0,
+  "invalid_coordinate_count": 0,
+  "outside_bbox_coordinate_count": 0,
+  "geometry_types": {
+    "LineString": 8535,
+    "MultiLineString": 37
+  },
+  "highway_counts": {
+    "footway": 73,
+    "living_street": 78,
+    "path": 74,
+    "pedestrian": 5,
+    "primary": 2,
+    "residential": 7798,
+    "service": 457,
+    "steps": 28,
+    "track": 52,
+    "trunk": 5
+  },
+  "bbox": {
+    "west": 74.78,
+    "south": 12.8,
+    "east": 75.05,
+    "north": 13.0
+  },
+  "passed": true,
+  "source": "existing",
+  "pbf_url": null,
+  "pbf_size_bytes": null,
+  "invalid_input_ways_skipped": 0,
+  "tiles_processed": 0,
+  "tiles_failed": 0,
+  "discarded_during_repair": {
+    "invalid_or_unidentifiable": 0,
+    "ineligible_by_osm_access_tags": 908,
+    "outside_bbox_or_empty": 0
+  }
+}

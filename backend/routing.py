@@ -10,6 +10,7 @@ from __future__ import annotations
 import heapq
 import json
 import math
+from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
@@ -17,6 +18,9 @@ from typing import Iterable
 
 PROFILES = {"general", "wheelchair", "walking_difficulty"}
 VERIFIED = {"verified", "confirmed", "human_verified"}
+COMMUNITY_ELIGIBLE_STATUSES = {"published", "verified"}
+COMMUNITY_TYPES = {"construction", "blocked", "surface_hazard", "missing_accessibility", "other"}
+COMMUNITY_SEVERITIES = {"low", "medium", "high"}
 EARTH_RADIUS_M = 6_371_000
 
 
@@ -53,6 +57,97 @@ def _truth(value: object) -> str:
 
 def _verified(properties: dict) -> bool:
     return _truth(properties.get("verification_status")) in VERIFIED
+
+
+def _parse_time(value):
+    if hasattr(value, "to_datetime"):
+        value = value.to_datetime()
+    if hasattr(value, "timestamp") and not isinstance(value, (str, int, float)):
+        try:
+            return datetime.fromtimestamp(value.timestamp(), tz=timezone.utc)
+        except (TypeError, ValueError, OSError):
+            return None
+    if isinstance(value, (int, float)):
+        return datetime.fromtimestamp(value, tz=timezone.utc)
+    if isinstance(value, str):
+        try:
+            return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
+        except ValueError:
+            return None
+    return None
+
+
+def normalize_community_reports(reports, now=None):
+    """Apply the server-side trust policy to reports from Firebase or local JSON.
+
+    Only active published/verified reports are eligible. Reports are treated as
+    route warnings and bounded costs, never as confirmed accessibility evidence.
+    """
+    now = now or datetime.now(timezone.utc)
+    eligible = []
+    seen = set()
+    for report in reports or []:
+        if not isinstance(report, dict):
+            continue
+        status = _truth(report.get("status"))
+        if status not in COMMUNITY_ELIGIBLE_STATUSES:
+            continue
+        try:
+            latitude = float(report.get("latitude"))
+            longitude = float(report.get("longitude"))
+        except (TypeError, ValueError):
+            continue
+        if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
+            continue
+        expires = _parse_time(report.get("expiresAt"))
+        if expires and expires <= now:
+            continue
+        created = _parse_time(report.get("createdAt"))
+        report_type = str(report.get("type") or "other").strip().lower()
+        severity = str(report.get("severity") or "medium").strip().lower()
+        if report_type not in COMMUNITY_TYPES:
+            report_type = "other"
+        if severity not in COMMUNITY_SEVERITIES:
+            severity = "medium"
+        report_id = str(report.get("id") or "").strip()
+        signature = (report_id or f"{report_type}:{severity}:{latitude:.5f}:{longitude:.5f}:{str(report.get('title', '')).strip().lower()}")
+        if signature in seen:
+            continue
+        seen.add(signature)
+        age_days = max(0.0, (now - created).total_seconds() / 86400) if created else 0.0
+        eligible.append({
+            "id": report_id or signature,
+            "type": report_type,
+            "severity": severity,
+            "status": status,
+            "latitude": latitude,
+            "longitude": longitude,
+            "title": str(report.get("title") or "Community condition").strip()[:120],
+            "age_days": age_days,
+        })
+    return eligible
+
+
+def load_community_reports(path):
+    """Load optional local development reports without requiring Firebase."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    return data.get("reports", data) if isinstance(data, (dict, list)) else []
+
+
+def _community_impact(report, profile):
+    severity = {"low": 0.18, "medium": 0.42, "high": 0.9}[report["severity"]]
+    category = {"blocked": 2.5, "construction": 1.15, "surface_hazard": 1.0, "missing_accessibility": 0.75, "other": 0.6}[report["type"]]
+    age_factor = max(0.4, 1.0 - report["age_days"] / 30.0)
+    trust_factor = 1.15 if report["status"] == "verified" else 0.85
+    profile_factor = {"general": 0.65, "walking_difficulty": 1.0, "wheelchair": 1.2}.get(profile, 1.0)
+    return severity * category * age_factor * trust_factor * profile_factor
+
+
+def community_reports_near_segment(reports, start, end, threshold_m=70):
+    return [report for report in reports if point_to_segment_m((report["longitude"], report["latitude"]), start, end) <= threshold_m]
 
 
 @dataclass(frozen=True)
@@ -93,29 +188,37 @@ class PedestrianGraph:
 
     def _build(self, features: list[dict], evidence: list[dict]) -> None:
         for feature in features:
-            if feature.get("geometry", {}).get("type") != "LineString":
+            geometry = feature.get("geometry", {})
+            if geometry.get("type") == "LineString":
+                lines = [geometry.get("coordinates", [])]
+            elif geometry.get("type") == "MultiLineString":
+                lines = geometry.get("coordinates", [])
+            else:
                 continue
-            raw = feature["geometry"].get("coordinates", [])
-            if len(raw) < 2:
-                continue
-            points = [tuple(map(float, point[:2])) for point in raw]
             properties = dict(feature.get("properties") or {})
             path_id = str(properties.get("path_id") or feature.get("id") or "osm-way")
             tags = dict(properties.get("osm_tags") or {})
             merged = {**tags, **properties}
-            for index, (start, end) in enumerate(zip(points, points[1:])):
-                if start == end:
+            segment_index = 0
+            for raw in lines:
+                if len(raw) < 2:
                     continue
-                start_id, end_id = self.node_id(start), self.node_id(end)
-                self.coordinates[start_id] = start
-                self.coordinates[end_id] = end
-                edge_properties = dict(merged)
-                edge_properties["path_id"] = path_id
-                edge = self._make_edge(start_id, end_id, (start, end), path_id, index, edge_properties, evidence)
-                self.adjacency.setdefault(start_id, []).append(edge)
-                if _truth(merged.get("oneway")) not in {"yes", "true", "1"}:
-                    reverse = self._make_edge(end_id, start_id, (end, start), path_id, index, edge_properties, evidence)
-                    self.adjacency.setdefault(end_id, []).append(reverse)
+                points = [tuple(map(float, point[:2])) for point in raw]
+                for start, end in zip(points, points[1:]):
+                    index = segment_index
+                    segment_index += 1
+                    if start == end:
+                        continue
+                    start_id, end_id = self.node_id(start), self.node_id(end)
+                    self.coordinates[start_id] = start
+                    self.coordinates[end_id] = end
+                    edge_properties = dict(merged)
+                    edge_properties["path_id"] = path_id
+                    edge = self._make_edge(start_id, end_id, (start, end), path_id, index, edge_properties, evidence)
+                    self.adjacency.setdefault(start_id, []).append(edge)
+                    if _truth(merged.get("oneway")) not in {"yes", "true", "1"}:
+                        reverse = self._make_edge(end_id, start_id, (end, start), path_id, index, edge_properties, evidence)
+                        self.adjacency.setdefault(end_id, []).append(reverse)
 
     def _make_edge(self, start_id, end_id, points, path_id, index, properties, evidence) -> Edge:
         associated = []
@@ -139,7 +242,7 @@ class PedestrianGraph:
         node, distance = min(self.coordinates.items(), key=lambda item: distance_m(point, item[1]))
         return node, distance_m(point, self.coordinates[node])
 
-    def _edge_cost(self, edge: Edge, profile: str) -> tuple[float, list[str], float]:
+    def _edge_cost(self, edge: Edge, profile: str, community_reports=()) -> tuple[float, list[str], float]:
         p = edge.properties
         verified = _verified(p)
         cost = edge.duration_s
@@ -195,9 +298,13 @@ class PedestrianGraph:
                 warnings.append(f"{label} prediction needs verification")
             else:
                 warnings.append(f"Potential {label} nearby; needs verification")
+        community = community_reports_near_segment(community_reports, edge.coordinates[0], edge.coordinates[-1])
+        for report in community:
+            penalty += edge.duration_s * _community_impact(report, profile)
+            warnings.append(f"Community report: {report['title']} ({report['severity']}, {report['status']})")
         return max(0.1, cost + penalty), warnings, penalty
 
-    def shortest_path(self, start: str, goal: str, profile: str, banned_edges=frozenset(), banned_nodes=frozenset()) -> Route | None:
+    def shortest_path(self, start: str, goal: str, profile: str, banned_edges=frozenset(), banned_nodes=frozenset(), community_reports=()) -> Route | None:
         queue = [(0.0, start, (start,), ())]
         best = {start: 0.0}
         while queue:
@@ -209,7 +316,7 @@ class PedestrianGraph:
             for edge in self.adjacency.get(node, []):
                 if edge.key in banned_edges or edge.end in banned_nodes:
                     continue
-                edge_cost, _, _ = self._edge_cost(edge, profile)
+                edge_cost, _, _ = self._edge_cost(edge, profile, community_reports)
                 if math.isinf(edge_cost):
                     continue
                 new_cost = cost + edge_cost
@@ -231,8 +338,8 @@ class PedestrianGraph:
                 return False, "Route contains incomplete edge geometry"
         return True, ""
 
-    def alternatives(self, start: str, goal: str, profile: str, count: int = 3) -> list[Route]:
-        first = self.shortest_path(start, goal, profile)
+    def alternatives(self, start: str, goal: str, profile: str, count: int = 3, community_reports=()) -> list[Route]:
+        first = self.shortest_path(start, goal, profile, community_reports=community_reports)
         if not first:
             return []
         found = [first]
@@ -244,11 +351,11 @@ class PedestrianGraph:
                 root_nodes = previous.nodes[: index + 1]
                 root_edges = previous.edges[:index]
                 removed = {route.edges[index].key for route in found if len(route.edges) > index and route.nodes[: index + 1] == root_nodes}
-                spur = self.shortest_path(root_nodes[-1], goal, profile, removed, set(root_nodes[:-1]))
+                spur = self.shortest_path(root_nodes[-1], goal, profile, removed, set(root_nodes[:-1]), community_reports)
                 if not spur:
                     continue
                 combined = Route(root_nodes[:-1] + spur.nodes, list(root_edges) + spur.edges, 0)
-                combined.cost = sum(self._edge_cost(edge, profile)[0] for edge in combined.edges)
+                combined.cost = sum(self._edge_cost(edge, profile, community_reports)[0] for edge in combined.edges)
                 signature = tuple(edge.key for edge in combined.edges)
                 if signature not in seen:
                     seen.add(signature)
@@ -258,7 +365,7 @@ class PedestrianGraph:
             found.append(heapq.heappop(candidates)[2])
         return found
 
-    def serialize_route(self, route: Route, requested_start, requested_destination, profile: str, snap_warnings: list[str]) -> dict:
+    def serialize_route(self, route: Route, requested_start, requested_destination, profile: str, snap_warnings: list[str], community_reports=()) -> dict:
         points: list[list[float]] = [[requested_start[0], requested_start[1]]]
         for edge in route.edges:
             edge_points = list(edge.coordinates)
@@ -270,7 +377,7 @@ class PedestrianGraph:
         warnings = list(snap_warnings)
         unknown = 0
         for edge in route.edges:
-            _, edge_warnings, _ = self._edge_cost(edge, profile)
+            _, edge_warnings, _ = self._edge_cost(edge, profile, community_reports)
             warnings.extend(edge_warnings)
             unknown += sum(_truth(edge.properties.get(name)) == "unknown" for name in ("surface", "incline", "wheelchair_access"))
         unique_warnings = list(dict.fromkeys(warnings))
@@ -278,7 +385,14 @@ class PedestrianGraph:
         penalty += sum(1 for warning in unique_warnings if "needs verification" in warning or "not independently verified" in warning) * 5
         penalty += min(25, unknown * 2) if profile != "general" else 0
         score = max(0, min(100, 100 - penalty))
-        return {"geometry": {"type": "LineString", "coordinates": points}, "distance": round(route.distance_m, 1), "duration": round(sum(edge.duration_s for edge in route.edges)), "accessibilityScore": score, "warnings": unique_warnings, "profile": profile, "pathIds": list(dict.fromkeys(edge.path_id for edge in route.edges))}
+        matched_reports = []
+        seen_reports = set()
+        for edge in route.edges:
+            for report in community_reports_near_segment(community_reports, edge.coordinates[0], edge.coordinates[-1]):
+                if report["id"] not in seen_reports:
+                    seen_reports.add(report["id"])
+                    matched_reports.append({key: report[key] for key in ("id", "type", "severity", "status", "title")})
+        return {"geometry": {"type": "LineString", "coordinates": points}, "distance": round(route.distance_m, 1), "duration": round(sum(edge.duration_s for edge in route.edges)), "accessibilityScore": score, "warnings": unique_warnings, "communityReports": matched_reports, "communityPenalty": round(sum(_community_impact(report, profile) for report in community_reports if report["id"] in seen_reports), 3), "profile": profile, "pathIds": list(dict.fromkeys(edge.path_id for edge in route.edges))}
 
 
 def _numeric(value: str) -> float:
