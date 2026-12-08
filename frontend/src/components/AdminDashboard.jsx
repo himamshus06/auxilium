@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { loadAdminReports, moderateAdminReport } from "../services/admin";
+import { loadAdminReports, loadAdminRouteRequests, moderateAdminReport } from "../services/admin";
 
 function dateLabel(value) {
   if (!value) return "Date unavailable";
@@ -9,21 +9,36 @@ function dateLabel(value) {
 
 export default function AdminDashboard({ onClose }) {
   const [reports, setReports] = useState([]);
+  const [routeRequests, setRouteRequests] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [busyId, setBusyId] = useState("");
   const [hasLoaded, setHasLoaded] = useState(false);
+  const [routeRequestError, setRouteRequestError] = useState("");
 
   async function refresh() {
     setLoading(true);
     setError("");
+    setRouteRequestError("");
     try {
-      const payload = await loadAdminReports();
-      setReports(Array.isArray(payload.reports) ? payload.reports : []);
-      setHasLoaded(true);
-    } catch (requestError) {
-      setError(requestError.message);
+      const [reportResult, routeResult] = await Promise.allSettled([loadAdminReports(), loadAdminRouteRequests()]);
+      if (reportResult.status === "fulfilled") {
+        setReports(Array.isArray(reportResult.value.reports) ? reportResult.value.reports : []);
+        setHasLoaded(true);
+      } else {
+        setError(reportResult.reason?.message || "Administrator report service is unavailable.");
+      }
+      if (routeResult.status === "fulfilled") {
+        const payload = routeResult.value;
+        if (payload.source !== "firebase" || !Array.isArray(payload.requests)) {
+          setRouteRequestError("The administrator route-request response was not a trusted Firebase result.");
+        } else {
+          setRouteRequests(payload.requests);
+        }
+      } else {
+        setRouteRequestError(routeResult.reason?.message || "Administrator route-request service is unavailable.");
+      }
     } finally { setLoading(false); }
   }
 
@@ -32,10 +47,12 @@ export default function AdminDashboard({ onClose }) {
     const handleSubmitted = () => refresh();
     const timer = window.setInterval(refresh, 30_000);
     window.addEventListener("auxilium:community-report-submitted", handleSubmitted);
+    window.addEventListener("auxilium:route-request-submitted", handleSubmitted);
     return () => {
       window.clearInterval(timer);
       window.clearTimeout(initialLoad);
       window.removeEventListener("auxilium:community-report-submitted", handleSubmitted);
+      window.removeEventListener("auxilium:route-request-submitted", handleSubmitted);
     };
   }, []);
 
@@ -59,6 +76,7 @@ export default function AdminDashboard({ onClose }) {
   const approved = reports.filter((report) => report.status === "published" || report.status === "verified");
   const rejected = reports.filter((report) => report.status === "rejected");
   const reviewed = reports.filter((report) => report.status !== "pending");
+  const pendingRouteRequests = routeRequests.filter((request) => request.status === "pending");
   return <main className="admin-page">
     <header className="profile-page-header">
       <button className="text-button" type="button" onClick={onClose}>← Back to map</button>
@@ -89,6 +107,21 @@ export default function AdminDashboard({ onClose }) {
         }) : <p>No pending reports.</p>}</div>
         <h2>Review history ({reviewed.length})</h2>
         <div className="admin-report-list">{reviewed.map((report) => <article className="admin-report history" key={report.id}><div className="admin-report-heading"><h3>{report.title || "Community report"}</h3><span>{report.status}</span></div><p>{report.rejectionReason || "Reviewed report"}</p><small>Reviewed {dateLabel(report.reviewedAt)} · reviewer recorded server-side</small></article>)}</div>
+        <h2>Missing route requests</h2>
+        {routeRequestError ? <div className="admin-unavailable" role="alert"><p>{routeRequestError}</p><button className="secondary-button" type="button" onClick={refresh} disabled={loading}>Retry route requests</button></div> : <>
+          <p className="profile-page-intro">Pending requests: {pendingRouteRequests.length} · Total submitted: {routeRequests.length}</p>
+          <div className="admin-report-list">{routeRequests.length ? routeRequests.map((request) => {
+            const start = request.start || {};
+            const destination = request.destination || {};
+            const pointLabel = (point) => Number.isFinite(Number(point.latitude)) && Number.isFinite(Number(point.longitude)) ? `${Number(point.latitude).toFixed(6)}, ${Number(point.longitude).toFixed(6)}` : "Location unavailable";
+            return <article className="admin-report" key={request.id}>
+              <div className="admin-report-heading"><h3>Missing route request</h3><span>{request.status || "pending"}</span></div>
+              <p>{request.details || "No description"}</p>
+              <small>Profile: {request.profile || "general"} · submitted {dateLabel(request.createdAt)}</small>
+              <small>Start: {pointLabel(start)} · Destination: {pointLabel(destination)}</small>
+            </article>;
+          }) : <p>No route requests have been submitted.</p>}</div>
+        </>}
       </>}
     </section>
   </main>;

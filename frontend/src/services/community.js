@@ -19,10 +19,6 @@ function readLocal(key) {
   try { return JSON.parse(localStorage.getItem(key) || "[]"); } catch { return []; }
 }
 
-function writeLocal(key, value) {
-  localStorage.setItem(key, JSON.stringify(value));
-}
-
 function inMangaloreBbox(latitude, longitude) {
   return Number.isFinite(latitude) && Number.isFinite(longitude)
     && latitude >= MANGALORE_BBOX.south && latitude <= MANGALORE_BBOX.north
@@ -128,10 +124,17 @@ export async function submitRouteRequest(request) {
   };
   if (firebaseConfigured && db && auth?.currentUser) {
     const reference = await addDoc(collection(db, "routeRequests"), { ...payload, createdAt: serverTimestamp() });
+    if (import.meta.env.DEV) {
+      console.info("AUXILIUM route request persisted", {
+        projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID,
+        collection: "routeRequests",
+        documentId: reference.id,
+        uidPrefix: `${auth.currentUser.uid.slice(0, 8)}…`,
+        status: payload.status,
+      });
+    }
+    window.dispatchEvent(new CustomEvent("auxilium:route-request-submitted", { detail: { requestId: reference.id } }));
     return { id: reference.id, ...payload };
   }
-  const key = "auxilium-route-requests";
-  const localRequest = { id: `local-${Date.now()}`, ...payload, createdAt: new Date().toISOString() };
-  writeLocal(key, [localRequest, ...readLocal(key)]);
-  return localRequest;
+  throw new Error("Sign in with Google to submit a route request to the administrator queue.");
 }

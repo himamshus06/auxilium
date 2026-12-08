@@ -13,6 +13,7 @@ from backend.community import (
     create_firebase_report,
     firestore_to_json,
     load_all_firebase_reports,
+    load_all_firebase_route_requests,
     load_trusted_community_reports,
     moderate_firebase_report,
 )
@@ -79,6 +80,30 @@ class handler(BaseHTTPRequestHandler):
                 self._send(403, {"error": str(error)})
             except Exception:
                 self._send(503, {"error": "Administrator report service is temporarily unavailable."})
+            return
+        if self.path == "/api/admin/route-requests":
+            try:
+                from backend.community import verify_admin_token
+                authorization = self.headers.get("Authorization", "")
+                token = authorization[7:].strip() if authorization.startswith("Bearer ") else ""
+                verify_admin_token(token)
+                requests, available, warning = load_all_firebase_route_requests()
+                if not available:
+                    self._send(503, {"error": warning or "Trusted Firebase route-request data is unavailable."})
+                    return
+                self._send(200, {
+                    "requests": requests,
+                    "source": "firebase",
+                    "warning": warning,
+                    "documentCount": len(requests),
+                    "pendingCount": sum(1 for item in requests if item.get("status") == "pending"),
+                })
+            except AuthenticationError as error:
+                self._send(401, {"error": str(error)})
+            except AuthorizationError as error:
+                self._send(403, {"error": str(error)})
+            except Exception:
+                self._send(503, {"error": "Administrator route-request service is temporarily unavailable."})
             return
         self._send(404, {"error": "Not found"})
 
