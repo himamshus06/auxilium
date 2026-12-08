@@ -12,6 +12,7 @@ from backend.community import (
     create_firebase_report,
     _admin_report,
     firestore_to_json,
+    load_all_firebase_route_requests,
 )
 
 
@@ -44,6 +45,34 @@ class TimestampReportDocument:
             "createdAt": datetime(2026, 12, 8, 10, 20, tzinfo=timezone.utc),
             "photos": [{"uploadedAt": datetime(2026, 12, 8, 10, 21, tzinfo=timezone.utc)}],
         }
+
+
+class RouteRequestDocument:
+    id = "route-request-1"
+
+    def to_dict(self):
+        return {
+            "status": "pending",
+            "createdBy": "user-1",
+            "profile": "wheelchair",
+            "details": "The mapped connection is missing.",
+            "start": {"latitude": 12.9, "longitude": 74.81},
+            "destination": {"latitude": 12.91, "longitude": 74.82},
+        }
+
+
+class RouteRequestCollection:
+    def stream(self):
+        return [RouteRequestDocument()]
+
+
+class RouteRequestFirestore:
+    def client(self):
+        return self
+
+    def collection(self, name):
+        self.collection_name = name
+        return RouteRequestCollection()
 
 
 class FailingDocument(FakeDocument):
@@ -120,6 +149,16 @@ class FakeTransactionalFirestore:
 
 
 class AdminTrustTests(unittest.TestCase):
+    def test_admin_route_request_loader_returns_persisted_request(self):
+        firestore = RouteRequestFirestore()
+        with patch("backend.community.firebase_admin_config_status", return_value={"package_installed": True, "credentials_configured": True, "project_configured": True}), patch("backend.community._firebase_modules", return_value=(None, firestore, None)):
+            requests, available, warning = load_all_firebase_route_requests()
+        self.assertTrue(available)
+        self.assertIsNone(warning)
+        self.assertEqual(requests[0]["id"], "route-request-1")
+        self.assertEqual(requests[0]["profile"], "wheelchair")
+        self.assertEqual(requests[0]["start"]["latitude"], 12.9)
+
     def test_admin_report_serializes_nested_firestore_timestamps(self):
         report = _admin_report(TimestampReportDocument())
         self.assertEqual(report["createdAt"], "2026-12-08T10:20:00Z")

@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import re
 import uuid
+import logging
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -33,6 +34,12 @@ PHOTO_MAX_BYTES = 5 * 1024 * 1024
 PHOTO_TYPES = {"image/jpeg", "image/png", "image/webp"}
 PHOTO_NAME = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
 ORIGINAL_PHOTO_NAME = re.compile(r"^[A-Za-z0-9._ -]{1,120}$")
+LOGGER = logging.getLogger("auxilium.community")
+
+
+def _diagnostic(message, *args):
+    if os.getenv("AUXILIUM_DIAGNOSTICS", "0") == "1":
+        LOGGER.warning(message, *args)
 
 
 class AuthenticationError(PermissionError):
@@ -322,6 +329,42 @@ def load_all_firebase_reports():
         return reports, True, warning
     except Exception:
         return [], False, "Trusted Firebase community data is unavailable."
+
+
+def _admin_route_request(document):
+    data = document.to_dict() or {}
+    return {"id": document.id, **{key: firestore_to_json(value) for key, value in data.items()}}
+
+
+def load_all_firebase_route_requests():
+    """Load route requests for the protected administrator dashboard."""
+    status = firebase_admin_config_status()
+    if not status["package_installed"]:
+        return [], False, "Firebase Admin SDK is not installed in the active Python environment."
+    if not status["credentials_configured"] and not status["project_configured"]:
+        return [], False, "Firebase Admin credentials are not configured."
+    try:
+        _, firestore, _ = _firebase_modules()
+        requests = []
+        malformed_count = 0
+        for document in firestore.client().collection("routeRequests").stream():
+            try:
+                requests.append(_admin_route_request(document))
+            except Exception:
+                malformed_count += 1
+        warning = f"{malformed_count} route request could not be fully loaded." if malformed_count else None
+        _diagnostic(
+            "routeRequests admin read: project=%s collection=routeRequests documents=%d pending=%d returned=%d warning=%s",
+            os.getenv("FIREBASE_ADMIN_PROJECT_ID") or os.getenv("GOOGLE_CLOUD_PROJECT") or os.getenv("GCLOUD_PROJECT") or "adc-project",
+            len(requests) + malformed_count,
+            sum(1 for item in requests if str(item.get("status") or "").lower() == "pending"),
+            len(requests),
+            bool(warning),
+        )
+        return requests, True, warning
+    except Exception as error:
+        _diagnostic("routeRequests admin read failed: project=%s error_type=%s", os.getenv("FIREBASE_ADMIN_PROJECT_ID") or os.getenv("GOOGLE_CLOUD_PROJECT") or os.getenv("GCLOUD_PROJECT") or "adc-project", type(error).__name__)
+        return [], False, "Trusted Firebase route-request data is unavailable."
 
 
 def moderate_firebase_report(id_token: str, report_id: str, decision: str, rejection_reason: str = ""):
