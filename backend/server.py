@@ -18,6 +18,7 @@ from .community import (
     load_all_firebase_route_requests,
     load_trusted_community_reports,
     moderate_firebase_report,
+    moderate_firebase_route_request,
     firestore_to_json,
 )
 from .routing import PROFILES, load_graph
@@ -63,8 +64,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Access-Control-Allow-Origin", os.getenv("AUXILIUM_CORS_ORIGIN", "http://localhost:5173"))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            # Client disconnected before the response finished writing.
+            return
 
     def do_OPTIONS(self):
         self.send_response(204)
@@ -140,15 +145,22 @@ class Handler(BaseHTTPRequestHandler):
         return authorization[7:].strip()
 
     def do_POST(self):
-        if self.path.startswith("/api/admin/community-reports/") and self.path.endswith("/moderate"):
+        is_report_mod = self.path.startswith("/api/admin/community-reports/") and self.path.endswith("/moderate")
+        is_route_mod = self.path.startswith("/api/admin/route-requests/") and self.path.endswith("/moderate")
+        if is_report_mod or is_route_mod:
             try:
                 size = int(self.headers.get("Content-Length", "0"))
                 if size > 8_000:
                     raise ValueError("Request is too large")
                 request = json.loads(self.rfile.read(size))
-                report_id = self.path[len("/api/admin/community-reports/"):-len("/moderate")].strip("/")
-                result = moderate_firebase_report(self._bearer_token(), report_id, request.get("decision"), request.get("rejectionReason"))
-                self._send(200, {"report": result})
+                if is_report_mod:
+                    item_id = self.path[len("/api/admin/community-reports/"):-len("/moderate")].strip("/")
+                    result = moderate_firebase_report(self._bearer_token(), item_id, request.get("decision"), request.get("rejectionReason"))
+                    self._send(200, {"report": result})
+                else:
+                    item_id = self.path[len("/api/admin/route-requests/"):-len("/moderate")].strip("/")
+                    result = moderate_firebase_route_request(self._bearer_token(), item_id, request.get("decision"), request.get("rejectionReason"))
+                    self._send(200, {"request": result})
             except AuthenticationError as error:
                 self._send(401, {"error": str(error)})
             except AuthorizationError as error:

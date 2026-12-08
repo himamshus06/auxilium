@@ -16,6 +16,7 @@ from backend.community import (
     load_all_firebase_route_requests,
     load_trusted_community_reports,
     moderate_firebase_report,
+    moderate_firebase_route_request,
 )
 from backend.routing import PROFILES
 from backend.server import GRAPH, _point, status_payload
@@ -113,14 +114,21 @@ class handler(BaseHTTPRequestHandler):
             if size > 32_000:
                 raise ValueError("Request is too large")
             request = json.loads(self.rfile.read(size))
-            if self.path.startswith("/api/admin/community-reports/") and self.path.endswith("/moderate"):
+            is_report_mod = self.path.startswith("/api/admin/community-reports/") and self.path.endswith("/moderate")
+            is_route_mod = self.path.startswith("/api/admin/route-requests/") and self.path.endswith("/moderate")
+            if is_report_mod or is_route_mod:
                 from backend.community import verify_admin_token
                 authorization = self.headers.get("Authorization", "")
                 token = authorization[7:].strip() if authorization.startswith("Bearer ") else ""
                 verify_admin_token(token)
-                report_id = self.path[len("/api/admin/community-reports/"):-len("/moderate")].strip("/")
-                result = moderate_firebase_report(token, report_id, request.get("decision"), request.get("rejectionReason"))
-                self._send(200, {"report": result})
+                if is_report_mod:
+                    item_id = self.path[len("/api/admin/community-reports/"):-len("/moderate")].strip("/")
+                    result = moderate_firebase_report(token, item_id, request.get("decision"), request.get("rejectionReason"))
+                    self._send(200, {"report": result})
+                else:
+                    item_id = self.path[len("/api/admin/route-requests/"):-len("/moderate")].strip("/")
+                    result = moderate_firebase_route_request(token, item_id, request.get("decision"), request.get("rejectionReason"))
+                    self._send(200, {"request": result})
                 return
             if self.path == "/api/community":
                 authorization = self.headers.get("Authorization", "")

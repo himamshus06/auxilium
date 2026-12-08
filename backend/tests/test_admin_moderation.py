@@ -233,6 +233,30 @@ class AdminTrustTests(unittest.TestCase):
         self.assertEqual(firestore.client_instance.update_payload["reviewedBy"], "admin-uid")
         self.assertEqual(firestore_to_json(result)["reviewedAt"], None)
 
+    def test_route_request_moderation_allows_and_discards(self):
+        from backend.community import ReportAlreadyReviewedError, moderate_firebase_route_request
+
+        firestore = FakeTransactionalFirestore()
+        with patch("backend.community._firebase_modules", return_value=(FakeAuth({"uid": "admin-uid", "admin": True}), firestore, None)):
+            approved = moderate_firebase_route_request("admin-token", "route-req-1", "approve")
+        self.assertEqual(approved["status"], "approved")
+
+        from types import SimpleNamespace
+        firestore_discard = FakeTransactionalFirestore()
+        doc_discard = firestore_discard.client_instance.collection("routeRequests").document("route-req-2")
+        doc_discard.get = lambda transaction=None: SimpleNamespace(exists=True, to_dict=lambda: {"status": ""})
+        with patch("backend.community._firebase_modules", return_value=(FakeAuth({"uid": "admin-uid", "admin": True}), firestore_discard, None)):
+            discarded = moderate_firebase_route_request("admin-token", "route-req-2", "reject", "Duplicate request")
+        self.assertEqual(discarded["status"], "rejected")
+        self.assertEqual(firestore_discard.client_instance.update_payload["rejectionReason"], "Duplicate request")
+
+        firestore_reviewed = FakeTransactionalFirestore()
+        doc_reviewed = firestore_reviewed.client_instance.collection("routeRequests").document("route-req-3")
+        doc_reviewed.get = lambda transaction=None: SimpleNamespace(exists=True, to_dict=lambda: {"status": "rejected"})
+        with patch("backend.community._firebase_modules", return_value=(FakeAuth({"uid": "admin-uid", "admin": True}), firestore_reviewed, None)):
+            with self.assertRaises(ReportAlreadyReviewedError):
+                moderate_firebase_route_request("admin-token", "route-req-3", "approve")
+
 
 if __name__ == "__main__":
     unittest.main()

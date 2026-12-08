@@ -446,13 +446,18 @@ def load_all_firebase_route_requests():
         return [], False, "Trusted Firebase route-request data is unavailable."
 
 
-def moderate_firebase_report(id_token: str, report_id: str, decision: str, rejection_reason: str = ""):
-    """Atomically approve or reject a pending report using a fresh transaction.
-
-    The Firestore transactional wrapper owns begin / retry / commit / rollback.
-    This avoids reusing a transaction after commit and safely handles concurrent
-    moderation attempts on the same report.
-    """
+def _moderate_firebase_document(
+    id_token: str,
+    collection_name: str,
+    document_id: str,
+    decision: str,
+    approved_status: str,
+    not_found_message: str,
+    reviewed_message: str,
+    rejection_reason: str = "",
+    allow_missing_pending: bool = False,
+):
+    """Atomically approve or reject a pending Firestore document using a fresh transaction."""
     decoded = verify_admin_token(id_token)
     decision = str(decision or "").strip().lower()
     if decision not in {"approve", "reject"}:
@@ -460,21 +465,24 @@ def moderate_firebase_report(id_token: str, report_id: str, decision: str, rejec
     rejection_reason = str(rejection_reason or "").strip()
     if len(rejection_reason) > 500:
         raise ValueError("Rejection reason is too long.")
-    if not report_id or len(report_id) > 200:
-        raise ValueError("Report ID is invalid.")
+    if not document_id or len(document_id) > 200:
+        raise ValueError("Document ID is invalid.")
     _, firestore, _ = _firebase_modules()
     client = firestore.client()
-    reference = client.collection("communityReports").document(report_id)
+    reference = client.collection(collection_name).document(document_id)
+
     @firestore.transactional
     def apply_moderation(transaction):
         snapshot = reference.get(transaction=transaction)
         if not snapshot.exists:
-            raise ReportNotFoundError("Community report was not found.")
+            raise ReportNotFoundError(not_found_message)
         current = snapshot.to_dict() or {}
-        if str(current.get("status") or "").lower() != "pending":
-            raise ReportAlreadyReviewedError("This community report has already been reviewed.")
+        current_status = str(current.get("status") or "").strip().lower()
+        is_pending = current_status == "pending" or (allow_missing_pending and current_status == "")
+        if not is_pending:
+            raise ReportAlreadyReviewedError(reviewed_message)
         update = {
-            "status": "published" if decision == "approve" else "rejected",
+            "status": approved_status if decision == "approve" else "rejected",
             "reviewedBy": decoded["uid"],
             "reviewedAt": firestore.SERVER_TIMESTAMP,
             "updatedAt": firestore.SERVER_TIMESTAMP,
@@ -491,10 +499,39 @@ def moderate_firebase_report(id_token: str, report_id: str, decision: str, rejec
         persisted = reference.get().to_dict() or {}
     except Exception:
         persisted = {}
-    result = {"id": report_id, **current, **persisted, "status": update["status"], "reviewedBy": decoded["uid"]}
+    result = {"id": document_id, **current, **persisted, "status": update["status"], "reviewedBy": decoded["uid"]}
     if "reviewedAt" not in result:
         result["reviewedAt"] = None
     return result
+
+
+def moderate_firebase_report(id_token: str, report_id: str, decision: str, rejection_reason: str = ""):
+    """Atomically approve or reject a pending community report."""
+    return _moderate_firebase_document(
+        id_token,
+        "communityReports",
+        report_id,
+        decision,
+        "published",
+        "Community report was not found.",
+        "This community report has already been reviewed.",
+        rejection_reason,
+    )
+
+
+def moderate_firebase_route_request(id_token: str, request_id: str, decision: str, rejection_reason: str = ""):
+    """Atomically approve or discard a pending route request."""
+    return _moderate_firebase_document(
+        id_token,
+        "routeRequests",
+        request_id,
+        decision,
+        "approved",
+        "Route request was not found.",
+        "This route request has already been reviewed.",
+        rejection_reason,
+        allow_missing_pending=True,
+    )
 
 
 def load_trusted_community_reports(local_path: Path, now=None, firebase_loader=load_firebase_admin_reports):

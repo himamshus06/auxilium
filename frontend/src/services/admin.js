@@ -44,3 +44,10 @@ export async function moderateAdminReport(reportId, decision, rejectionReason = 
     body: JSON.stringify({ decision, rejectionReason }),
   });
 }
+
+export async function moderateAdminRouteRequest(requestId, decision, rejectionReason = "") {
+  return adminRequest(`/api/admin/route-requests/${encodeURIComponent(requestId)}/moderate`, {
+    method: "POST",
+    body: JSON.stringify({ decision, rejectionReason }),
+  });
+}
