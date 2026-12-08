@@ -9,6 +9,7 @@ import json
 import math
 import os
 import argparse
+from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 import requests
@@ -39,6 +40,7 @@ GRAPH_URL = "https://graph.mapillary.com"
 DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 OUTPUT_FILE = Path(__file__).parent / "output" / "mangalore_mapillary_accessibility.geojson"
 OSM_PATHS_FILE = Path(__file__).parent / "output" / "pedestrian_paths.geojson"
+FRONTEND_EVIDENCE_FILE = PROJECT_ROOT / "frontend" / "public" / "data" / "mangalore_mapillary_accessibility.geojson"
 
 # Keep this intentionally conservative. Unknown detections remain available in
 # raw_value, but only likely accessibility-related values become evidence.
@@ -306,6 +308,30 @@ def load_existing_features():
         return []
 
 
+def publish_legacy_output(output):
+    """Explicit legacy publication with review synchronization and backups."""
+    from accessibility_quality import synchronize_review_artifacts
+
+    OUTPUT_FILE.parent.mkdir(parents=True, exist_ok=True)
+    if OUTPUT_FILE.exists():
+        backup = OUTPUT_FILE.with_name(
+            f"{OUTPUT_FILE.stem}.legacy-backup-{datetime.now().strftime('%Y%m%d-%H%M%S')}{OUTPUT_FILE.suffix}"
+        )
+        backup.write_bytes(OUTPUT_FILE.read_bytes())
+        print(f"Legacy canonical backup: {backup.resolve()}")
+    temporary = OUTPUT_FILE.with_suffix(OUTPUT_FILE.suffix + ".tmp")
+    temporary.write_text(json.dumps(output, indent=2), encoding="utf-8")
+    temporary.replace(OUTPUT_FILE)
+    paths = load_osm_paths()
+    synchronize_review_artifacts(output, {"type": "FeatureCollection", "features": paths})
+    if FRONTEND_EVIDENCE_FILE.parent.exists():
+        frontend_temporary = FRONTEND_EVIDENCE_FILE.with_suffix(FRONTEND_EVIDENCE_FILE.suffix + ".tmp")
+        frontend_temporary.write_text(json.dumps(output, indent=2), encoding="utf-8")
+        frontend_temporary.replace(FRONTEND_EVIDENCE_FILE)
+
+
+def legacy_write_enabled(no_write, allow_legacy_write):
+    return bool(allow_legacy_write and not no_write)
 def load_inspection_features(path):
     if not path:
         return []
@@ -421,6 +447,7 @@ def main():
     parser.add_argument("--inspection-file", help="Write a separate JSON inspection report for AI results.")
     parser.add_argument("--import-inspection-file", help="Include validated Gemini records from a separate inspection report.")
     parser.add_argument("--no-write", action="store_true", help="Run collection and analysis without changing the GeoJSON output.")
+    parser.add_argument("--allow-legacy-write", action="store_true", help="Deprecated explicit opt-in: publish through the legacy script with review synchronization.")
     args = parser.parse_args()
     token = os.getenv("MAPILLARY_ACCESS_TOKEN")
     if not token:
@@ -545,9 +572,11 @@ def main():
             "note": "Evidence only. Review before using for accessible routing.",
         },
     }
-    if not args.no_write:
-        OUTPUT_FILE.parent.mkdir(exist_ok=True)
-        OUTPUT_FILE.write_text(json.dumps(output, indent=2), encoding="utf-8")
+    if legacy_write_enabled(args.no_write, args.allow_legacy_write):
+        print("Warning: ingest_mapillary.py is deprecated for canonical publication; use mangalore_ai_pipeline.py for resumable analysis.")
+        publish_legacy_output(output)
+    elif not args.no_write:
+        print("Warning: legacy canonical write skipped. Use mangalore_ai_pipeline.py, or pass --allow-legacy-write explicitly.")
     print(f"Images retrieved: {len(images)}")
     print(f"Gemini images successfully analysed: {ai_successful_images}")
     print(f"Gemini failed analyses: {ai_failed_images}")

@@ -7,9 +7,10 @@ from pathlib import Path
 import shutil
 import time
 import xml.etree.ElementTree as ET
+import re
 
 import requests
-from shapely.geometry import LineString, box
+from shapely.geometry import LineString, MultiLineString, box, mapping, shape
 
 
 OUTPUT_DIR = Path(__file__).resolve().parent / "output"
@@ -29,6 +30,18 @@ REQUEST_READ_TIMEOUT_SECONDS = 120
 
 # Include dedicated pedestrian ways and roads that can carry pedestrian access.
 HIGHWAY_VALUES = "footway|path|pedestrian|steps|crossing|cycleway|bridleway|corridor|service|living_street|residential|track|unclassified|road|tertiary|secondary|primary"
+ELIGIBLE_HIGHWAYS = set(HIGHWAY_VALUES.split("|"))
+
+
+def is_eligible_pedestrian_way(tags):
+    if "sidewalk" not in tags and tags.get("highway") not in ELIGIBLE_HIGHWAYS:
+        return False
+    foot_access = tags.get("foot", "").lower()
+    if foot_access == "no":
+        return False
+    if tags.get("access", "").lower() in {"no", "private"} and foot_access not in {"yes", "designated", "permissive", "official"}:
+        return False
+    return True
 
 
 def bbox_tiles(bbox, tile_size):
@@ -148,6 +161,76 @@ def element_to_feature(element):
     }
 
 
+def clip_geometry_to_bbox(geometry, bbox):
+    """Clip a GeoJSON line geometry and return a valid line-only geometry."""
+    if not isinstance(geometry, dict) or geometry.get("type") not in {"LineString", "MultiLineString"}:
+        return None
+    try:
+        clipped = shape(geometry).intersection(box(*bbox))
+    except (TypeError, ValueError):
+        return None
+    if clipped.is_empty:
+        return None
+    if clipped.geom_type == "LineString" and len(clipped.coords) >= 2:
+        return mapping(clipped)
+    if clipped.geom_type == "MultiLineString":
+        parts = [part for part in clipped.geoms if len(part.coords) >= 2]
+        if not parts:
+            return None
+        return mapping(parts[0]) if len(parts) == 1 else mapping(clipped)
+    if clipped.geom_type == "GeometryCollection":
+        parts = [part for part in clipped.geoms if part.geom_type == "LineString" and len(part.coords) >= 2]
+        if not parts:
+            return None
+        return mapping(parts[0]) if len(parts) == 1 else mapping(MultiLineString(parts))
+    return None
+
+
+def repair_existing_feature(feature, bbox):
+    """Upgrade a previously generated feature without discarding its OSM tags."""
+    properties = dict(feature.get("properties") or {})
+    path_id = str(properties.get("path_id") or feature.get("id") or "")
+    raw_id = properties.get("osm_id")
+    if raw_id is None:
+        match = re.fullmatch(r"osm_way_(\d+)", path_id)
+        raw_id = match.group(1) if match else None
+    if raw_id is None:
+        return None
+    try:
+        osm_id = int(raw_id)
+    except (TypeError, ValueError):
+        return None
+    tags = dict(properties.get("osm_tags") or {})
+    if not tags:
+        normalized_keys = {"osm_id", "osm_type", "path_id", "source", "verification_status", "osm_tags"}
+        tags = {key: value for key, value in properties.items() if key not in normalized_keys}
+    geometry = clip_geometry_to_bbox(feature.get("geometry"), bbox)
+    if not geometry:
+        return None
+    return element_to_feature({"type": "way", "id": osm_id, "tags": tags, "geometry": geometry})
+
+
+def repair_existing_geojson(input_path, bbox):
+    data = json.loads(Path(input_path).read_text(encoding="utf-8"))
+    features_by_id = {}
+    discarded = {"invalid_or_unidentifiable": 0, "ineligible_by_osm_access_tags": 0, "outside_bbox_or_empty": 0}
+    for feature in data.get("features", []):
+        tags = dict((feature.get("properties") or {}).get("osm_tags") or {})
+        if not is_eligible_pedestrian_way(tags):
+            discarded["ineligible_by_osm_access_tags"] += 1
+            continue
+        repaired = repair_existing_feature(feature, bbox)
+        if repaired is None:
+            discarded["invalid_or_unidentifiable"] += 1
+            continue
+        feature_id = repaired["properties"]["path_id"]
+        if feature_id not in features_by_id:
+            features_by_id[feature_id] = repaired
+        else:
+            discarded["outside_bbox_or_empty"] += 1
+    return sorted(features_by_id.values(), key=lambda item: item["id"]), discarded
+
+
 def download_pbf(url, destination):
     destination.parent.mkdir(parents=True, exist_ok=True)
     with requests.Session() as session:
@@ -202,12 +285,7 @@ def extract_geofabrik(bbox, pbf_url, pbf_file):
 
         def way(self, way):
             tags = dict(way.tags)
-            if "sidewalk" not in tags and tags.get("highway") not in set(HIGHWAY_VALUES.split("|")):
-                return
-            foot_access = tags.get("foot", "").lower()
-            if foot_access == "no":
-                return
-            if tags.get("access", "").lower() in {"no", "private"} and foot_access not in {"yes", "designated", "permissive", "official"}:
+            if not is_eligible_pedestrian_way(tags):
                 return
             coordinates = []
             for node in way.nodes:
@@ -260,16 +338,30 @@ def backup_output():
 
 def validate_features(features, bbox):
     west, south, east, north = bbox
-    osm_ids = [feature["properties"]["osm_id"] for feature in features]
+    required_properties = {"osm_id", "osm_type", "path_id", "osm_tags"}
+    osm_ids = []
+    missing_required_properties = 0
+    invalid_geometries = 0
     highway_counts = {}
     geometry_counts = {}
     invalid_coordinates = 0
     outside_bbox_coordinates = 0
     for feature in features:
         props = feature["properties"]
+        if not required_properties.issubset(props):
+            missing_required_properties += 1
+        try:
+            osm_ids.append(int(props["osm_id"]))
+        except (KeyError, TypeError, ValueError):
+            osm_ids.append(None)
         highway = props.get("highway", "unknown")
         highway_counts[highway] = highway_counts.get(highway, 0) + 1
         geometry = feature["geometry"]
+        try:
+            if geometry.get("type") not in {"LineString", "MultiLineString"} or not shape(geometry).is_valid:
+                invalid_geometries += 1
+        except (AttributeError, TypeError, ValueError):
+            invalid_geometries += 1
         geometry_counts[geometry["type"]] = geometry_counts.get(geometry["type"], 0) + 1
         lines = (geometry["coordinates"] if geometry["type"] == "MultiLineString"
                  else [geometry["coordinates"]])
@@ -282,12 +374,15 @@ def validate_features(features, bbox):
     return {
         "feature_count": len(features),
         "unique_osm_way_ids": len(set(osm_ids)),
-        "duplicate_osm_way_ids": len(osm_ids) - len(set(osm_ids)),
+        "duplicate_osm_way_ids": len([item for item in osm_ids if item is not None]) - len({item for item in osm_ids if item is not None}),
+        "missing_required_property_count": missing_required_properties,
+        "invalid_geometry_count": invalid_geometries,
         "invalid_coordinate_count": invalid_coordinates,
         "outside_bbox_coordinate_count": outside_bbox_coordinates,
         "geometry_types": geometry_counts,
         "highway_counts": dict(sorted(highway_counts.items())),
         "bbox": {"west": west, "south": south, "east": east, "north": north},
+        "passed": not any((missing_required_properties, invalid_geometries, invalid_coordinates, outside_bbox_coordinates, len([item for item in osm_ids if item is not None]) - len({item for item in osm_ids if item is not None}))),
     }
 
 
@@ -297,10 +392,13 @@ def main():
     parser.add_argument("--tile-size", type=float, default=DEFAULT_TILE_SIZE, help="Tile size in degrees.")
     parser.add_argument("--delay", type=float, default=REQUEST_DELAY_SECONDS, help="Delay between Overpass requests.")
     parser.add_argument("--overpass-url", default=DEFAULT_OVERPASS_URL, help="Overpass API interpreter URL.")
-    parser.add_argument("--source", choices=("overpass", "osm_api", "geofabrik"), default="geofabrik")
+    parser.add_argument("--source", choices=("overpass", "osm_api", "geofabrik", "existing"), default="geofabrik")
     parser.add_argument("--osm-api-url", default=DEFAULT_OSM_API_URL, help="Official OSM map API URL for small fallback tiles.")
     parser.add_argument("--pbf-url", default=DEFAULT_GEOFABRIK_URL, help="Geofabrik PBF URL.")
     parser.add_argument("--pbf-file", type=Path, default=DEFAULT_PBF_FILE, help="Local PBF cache path.")
+    parser.add_argument("--input-geojson", type=Path, help="Existing GeoJSON to repair when --source existing is used.")
+    parser.add_argument("--output-file", type=Path, default=OUTPUT_FILE, help="Output GeoJSON path.")
+    parser.add_argument("--report-file", type=Path, help="Optional validation report path.")
     args = parser.parse_args()
     if args.tile_size <= 0:
         raise SystemExit("--tile-size must be greater than zero.")
@@ -312,8 +410,13 @@ def main():
     pbf_size = None
     invalid_input_ways = 0
     tiles = []
+    discarded = {}
     if args.source == "geofabrik":
         features, pbf_size, invalid_input_ways = extract_geofabrik(args.bbox, args.pbf_url, args.pbf_file)
+    elif args.source == "existing":
+        if not args.input_geojson:
+            raise SystemExit("--input-geojson is required when --source existing is used.")
+        features, discarded = repair_existing_geojson(args.input_geojson, args.bbox)
     else:
         tiles = list(bbox_tiles(args.bbox, args.tile_size))
         print(f"Tiles to process: {len(tiles)}")
@@ -336,7 +439,9 @@ def main():
         features.sort(key=lambda feature: feature["id"])
 
     validation = validate_features(features, args.bbox)
-    backup = backup_output()
+    if not validation["passed"]:
+        raise SystemExit(f"Validation failed; refusing to write output: {json.dumps(validation, sort_keys=True)}")
+    backup = backup_output() if args.output_file.resolve() == OUTPUT_FILE.resolve() else None
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     output = {
         "type": "FeatureCollection",
@@ -356,14 +461,18 @@ def main():
             "unique_osm_ways": len(features),
             "validation": validation,
             "invalid_input_ways_skipped": invalid_input_ways,
+            "repaired_from": str(args.input_geojson.resolve()) if args.source == "existing" else None,
+            "discarded_during_repair": discarded,
         },
     }
-    OUTPUT_FILE.write_text(json.dumps(output, indent=2), encoding="utf-8")
-    report_file = OUTPUT_DIR / "osm_coverage_report.json"
-    report_file.write_text(json.dumps({**validation, "source": args.source, "pbf_url": args.pbf_url if args.source == "geofabrik" else None, "pbf_size_bytes": pbf_size, "invalid_input_ways_skipped": invalid_input_ways, "tiles_processed": len(tiles), "tiles_failed": len(failures)}, indent=2), encoding="utf-8")
+    args.output_file.parent.mkdir(parents=True, exist_ok=True)
+    args.output_file.write_text(json.dumps(output, indent=2), encoding="utf-8")
+    report_file = args.report_file or (OUTPUT_DIR / "osm_coverage_report.json")
+    report_file.parent.mkdir(parents=True, exist_ok=True)
+    report_file.write_text(json.dumps({**validation, "source": args.source, "pbf_url": args.pbf_url if args.source == "geofabrik" else None, "pbf_size_bytes": pbf_size, "invalid_input_ways_skipped": invalid_input_ways, "tiles_processed": len(tiles), "tiles_failed": len(failures), "discarded_during_repair": discarded}, indent=2), encoding="utf-8")
     print(f"Unique pedestrian ways: {len(features)}")
     print(f"Tiles failed: {len(failures)}")
-    print(f"GeoJSON saved to: {OUTPUT_FILE.resolve()}")
+    print(f"GeoJSON saved to: {args.output_file.resolve()}")
     print(f"Validation report saved to: {report_file.resolve()}")
     if backup:
         print(f"Previous GeoJSON backed up to: {backup.resolve()}")

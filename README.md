@@ -36,6 +36,18 @@ Open the local Vite URL shown in the terminal. Select two points on the map to r
 
 AI observations remain unverified until a human reviewer accepts, rejects or flags them.
 
+## Community updates and route requests
+
+Signed-in users can report construction, blocked paths, surface hazards and other local conditions from the map. New reports start as pending; published or verified reports are displayed as map markers and applied by the backend to route costs and warnings. Users can also select a start and destination and submit a request for a missing pedestrian connection.
+
+Community reports are stored in the Firestore `communityReports` collection and missing-route requests in `routeRequests`. Deploy `firestore.rules` after enabling Firebase so authenticated submissions are accepted. Local demo mode stores submissions in browser storage.
+
+Community conditions are also passed to the routing backend. The server trust policy accepts only active `published` or `verified` reports, ignores `pending`, `rejected` and expired reports, deduplicates report IDs, and applies bounded severity/category/age costs within 70 metres of a route segment. These are route warnings and recommendation costs only; they never become confirmed accessibility evidence. For offline development, place a JSON array (or `{ "reports": [] }`) at `data-pipeline/output/community_reports.json`. The frontend request feed remains supported when Firebase is unavailable.
+
+Reviewer controls are enabled only for Firebase users with the server-issued `reviewer` or `admin` custom claim. Set those claims through a trusted administrative process; do not add a role field from the browser or user profile. The optional backend Firebase Admin integration uses `GOOGLE_APPLICATION_CREDENTIALS` or application default credentials and reads the `communityReports` collection server-side. Without Admin credentials, the backend explicitly reports unavailable trusted community data and does not use browser-supplied moderation status for routing.
+
+Administrator moderation is claim-protected. Configure the two approved administrator emails only in the backend environment variable `AUXILIUM_ADMIN_EMAILS` (comma-separated; never in `frontend/.env*`), then run `python -m backend.bootstrap_admin --dry-run` followed by `python -m backend.bootstrap_admin --apply` using the intended Firebase Admin credentials. Users must sign out and back in after claims change so Firebase issues a fresh ID token. The protected dashboard is served through `/api/admin/community-reports`; the backend returns 401 without a token and 403 without the trusted `admin: true` claim. To revoke a claim, remove the email from the backend secret and run `python -m backend.bootstrap_admin --revoke <email> --apply`.
+
 ## Firebase
 
 Set these variables in `frontend/.env.local` or the deployment environment:

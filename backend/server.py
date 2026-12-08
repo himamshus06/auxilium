@@ -7,11 +7,39 @@ import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from .community import (
+    AuthenticationError,
+    AuthorizationError,
+    ReportAlreadyReviewedError,
+    ReportNotFoundError,
+    create_firebase_report,
+    firebase_admin_config_status,
+    load_all_firebase_reports,
+    load_trusted_community_reports,
+    moderate_firebase_report,
+)
 from .routing import PROFILES, load_graph
 
 
 ROOT = Path(__file__).resolve().parents[1]
 GRAPH = load_graph(ROOT / "data-pipeline/output/pedestrian_paths.geojson", ROOT / "data-pipeline/output/mangalore_mapillary_accessibility.geojson")
+COMMUNITY_REPORTS_FILE = ROOT / "data-pipeline/output/community_reports.json"
+COVERAGE_FILE = ROOT / "data-pipeline/output/mangalore_ai_coverage_report.json"
+
+
+def status_payload():
+    try:
+        coverage = json.loads(COVERAGE_FILE.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        coverage = {}
+    return {
+        "service": "auxilium-routing",
+        "graph_nodes": len(GRAPH.coordinates),
+        "graph_edges": sum(len(edges) for edges in GRAPH.adjacency.values()),
+        "community_data_mode": "firebase_admin_or_local_fixture",
+        "firebase_admin": firebase_admin_config_status(),
+        "coverage": coverage,
+    }
 
 
 def _point(value, name):
@@ -39,7 +67,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_OPTIONS(self):
         self.send_response(204)
         self.send_header("Access-Control-Allow-Origin", os.getenv("AUXILIUM_CORS_ORIGIN", "http://localhost:5173"))
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
         self.send_header("Access-Control-Allow-Methods", "POST, OPTIONS")
         self.end_headers()
 
@@ -47,10 +75,65 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/health":
             self._send(200, {"ok": True, "nodes": len(GRAPH.coordinates), "edges": sum(len(edges) for edges in GRAPH.adjacency.values())})
             return
+        if self.path == "/api/status":
+            self._send(200, status_payload())
+            return
+        if self.path == "/api/community":
+            reports, source, warning = load_trusted_community_reports(COMMUNITY_REPORTS_FILE)
+            self._send(200, {
+                "reports": reports,
+                "source": source,
+                "available": source == "firebase",
+                "warning": warning,
+            })
+            return
+        if self.path == "/api/admin/community-reports":
+            try:
+                token = self._bearer_token()
+                from .community import verify_admin_token
+                verify_admin_token(token)
+                reports, available, warning = load_all_firebase_reports()
+                if not available:
+                    self._send(503, {"error": warning or "Trusted Firebase data is unavailable."})
+                    return
+                self._send(200, {"reports": reports, "source": "firebase"})
+            except AuthenticationError as error:
+                self._send(401, {"error": str(error)})
+            except AuthorizationError as error:
+                self._send(403, {"error": str(error)})
+            return
         self._send(404, {"error": "Not found"})
 
+    def _bearer_token(self):
+        authorization = self.headers.get("Authorization", "")
+        if not authorization.startswith("Bearer ") or not authorization[7:].strip():
+            raise AuthenticationError("Authentication is required.")
+        return authorization[7:].strip()
+
     def do_POST(self):
-        if self.path != "/api/routes":
+        if self.path.startswith("/api/admin/community-reports/") and self.path.endswith("/moderate"):
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+                if size > 8_000:
+                    raise ValueError("Request is too large")
+                request = json.loads(self.rfile.read(size))
+                report_id = self.path[len("/api/admin/community-reports/"):-len("/moderate")].strip("/")
+                result = moderate_firebase_report(self._bearer_token(), report_id, request.get("decision"), request.get("rejectionReason"))
+                self._send(200, {"report": result})
+            except AuthenticationError as error:
+                self._send(401, {"error": str(error)})
+            except AuthorizationError as error:
+                self._send(403, {"error": str(error)})
+            except ReportNotFoundError as error:
+                self._send(404, {"error": str(error)})
+            except ReportAlreadyReviewedError as error:
+                self._send(409, {"error": str(error)})
+            except (ValueError, json.JSONDecodeError) as error:
+                self._send(400, {"error": str(error)})
+            except Exception as error:
+                self._send(503, {"error": f"Moderation service unavailable: {error}"})
+            return
+        if self.path not in {"/api/routes", "/api/community"}:
             self._send(404, {"error": "Not found"})
             return
         try:
@@ -58,6 +141,10 @@ class Handler(BaseHTTPRequestHandler):
             if size > 32_000:
                 raise ValueError("Request is too large")
             request = json.loads(self.rfile.read(size))
+            if self.path == "/api/community":
+                report = create_firebase_report(self._bearer_token(), request)
+                self._send(201, {"report": report})
+                return
             profile = request.get("profile", "general")
             if profile not in PROFILES:
                 raise ValueError("profile must be general, wheelchair, or walking_difficulty")
@@ -72,7 +159,8 @@ class Handler(BaseHTTPRequestHandler):
                 snap_warnings.append(f"Start snapped {round(start_snap)} m to mapped pedestrian data")
             if destination_snap > 100:
                 snap_warnings.append(f"Destination snapped {round(destination_snap)} m to mapped pedestrian data")
-            routes = GRAPH.alternatives(start_node, destination_node, profile, count)
+            reports, report_source, report_warning = load_trusted_community_reports(COMMUNITY_REPORTS_FILE)
+            routes = GRAPH.alternatives(start_node, destination_node, profile, count, reports)
             if not routes:
                 self._send(422, {"error": "No pedestrian route was found for this profile"})
                 return
@@ -80,11 +168,21 @@ class Handler(BaseHTTPRequestHandler):
             for route in routes:
                 valid, _ = GRAPH.validate_route(route, start_node, destination_node)
                 if valid:
-                    valid_routes.append(GRAPH.serialize_route(route, start, destination, profile, snap_warnings))
+                    payload = GRAPH.serialize_route(route, start, destination, profile, snap_warnings, reports)
+                    if report_warning:
+                        payload["warnings"].append(report_warning)
+                        payload["communityDataStatus"] = report_source
+                    else:
+                        payload["communityDataStatus"] = report_source
+                    valid_routes.append(payload)
             if not valid_routes:
                 self._send(422, {"error": "No complete pedestrian route was found for this profile"})
                 return
             self._send(200, {"routes": valid_routes, "requested": {"start": start, "destination": destination}})
+        except AuthenticationError as error:
+            self._send(401, {"error": str(error)})
+        except AuthorizationError as error:
+            self._send(403, {"error": str(error)})
         except (ValueError, json.JSONDecodeError) as error:
             self._send(400, {"error": str(error)})
         except Exception as error:

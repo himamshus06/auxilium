@@ -1,0 +1,21 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /communityReports/{userId}/{reportId}/{fileName} {
+      allow write: if request.auth != null
+        && request.auth.uid == userId
+        && request.resource.size > 0
+        && request.resource.size <= 5 * 1024 * 1024
+        && request.resource.contentType in ['image/jpeg', 'image/png', 'image/webp'];
+      // Photos remain private. The administrator backend issues short-lived
+      // signed URLs for moderation; the public map does not expose binaries.
+      allow read: if request.auth != null
+        && (request.auth.uid == userId || request.auth.token.admin == true);
+      allow delete: if request.auth != null
+        && (request.auth.uid == userId || request.auth.token.admin == true);
+    }
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

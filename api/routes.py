@@ -2,9 +2,32 @@
 
 from http.server import BaseHTTPRequestHandler
 import json
+import os
+from pathlib import Path
 
+from backend.community import (
+    AuthenticationError,
+    AuthorizationError,
+    ReportAlreadyReviewedError,
+    ReportNotFoundError,
+    create_firebase_report,
+    load_all_firebase_reports,
+    load_trusted_community_reports,
+    moderate_firebase_report,
+)
 from backend.routing import PROFILES
-from backend.server import GRAPH, _point
+from backend.server import GRAPH, _point, status_payload
+
+ROOT = Path(__file__).resolve().parents[1]
+COMMUNITY_REPORTS_FILE = ROOT / "data-pipeline/output/community_reports.json"
+
+
+def serialize_route_with_community(route, start, destination, profile, snap_warnings, reports, source, warning):
+    payload = GRAPH.serialize_route(route, start, destination, profile, snap_warnings, reports)
+    if warning:
+        payload["warnings"].append(warning)
+    payload["communityDataStatus"] = source
+    return payload
 
 
 class handler(BaseHTTPRequestHandler):
@@ -12,8 +35,8 @@ class handler(BaseHTTPRequestHandler):
         body = json.dumps(payload).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Origin", os.getenv("AUXILIUM_CORS_ORIGIN", "http://localhost:5173"))
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
         self.send_header("Access-Control-Allow-Methods", "POST, OPTIONS")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -22,12 +45,61 @@ class handler(BaseHTTPRequestHandler):
     def do_OPTIONS(self):
         self._send(204, {})
 
+    def do_GET(self):
+        if self.path == "/api/status":
+            self._send(200, status_payload())
+            return
+        if self.path == "/api/community":
+            reports, source, warning = load_trusted_community_reports(COMMUNITY_REPORTS_FILE)
+            self._send(200, {
+                "reports": reports,
+                "source": source,
+                "available": source == "firebase",
+                "warning": warning,
+            })
+            return
+        if self.path == "/api/admin/community-reports":
+            try:
+                authorization = self.headers.get("Authorization", "")
+                token = authorization[7:].strip() if authorization.startswith("Bearer ") else ""
+                from backend.community import verify_admin_token
+                verify_admin_token(token)
+                reports, available, warning = load_all_firebase_reports()
+                if not available:
+                    self._send(503, {"error": warning or "Trusted Firebase data is unavailable."})
+                    return
+                self._send(200, {"reports": reports, "source": "firebase"})
+            except AuthenticationError as error:
+                self._send(401, {"error": str(error)})
+            except AuthorizationError as error:
+                self._send(403, {"error": str(error)})
+            return
+        self._send(404, {"error": "Not found"})
+
     def do_POST(self):
         try:
             size = int(self.headers.get("Content-Length", "0"))
             if size > 32_000:
                 raise ValueError("Request is too large")
             request = json.loads(self.rfile.read(size))
+            if self.path.startswith("/api/admin/community-reports/") and self.path.endswith("/moderate"):
+                from backend.community import verify_admin_token
+                authorization = self.headers.get("Authorization", "")
+                token = authorization[7:].strip() if authorization.startswith("Bearer ") else ""
+                verify_admin_token(token)
+                report_id = self.path[len("/api/admin/community-reports/"):-len("/moderate")].strip("/")
+                result = moderate_firebase_report(token, report_id, request.get("decision"), request.get("rejectionReason"))
+                self._send(200, {"report": result})
+                return
+            if self.path == "/api/community":
+                authorization = self.headers.get("Authorization", "")
+                token = authorization[7:].strip() if authorization.startswith("Bearer ") else ""
+                report = create_firebase_report(token, request)
+                self._send(201, {"report": report})
+                return
+            if self.path != "/api/routes":
+                self._send(404, {"error": "Not found"})
+                return
             profile = request.get("profile", "general")
             if profile not in PROFILES:
                 raise ValueError("profile must be general, wheelchair, or walking_difficulty")
@@ -43,16 +115,22 @@ class handler(BaseHTTPRequestHandler):
                 snap_warnings.append(f"Start snapped {round(start_snap)} m to mapped pedestrian data")
             if destination_snap > 100:
                 snap_warnings.append(f"Destination snapped {round(destination_snap)} m to mapped pedestrian data")
-            routes = GRAPH.alternatives(start_node, destination_node, profile, count)
-            valid_routes = [
-                GRAPH.serialize_route(route, start, destination, profile, snap_warnings)
-                for route in routes
-                if GRAPH.validate_route(route, start_node, destination_node)[0]
-            ]
+            reports, report_source, report_warning = load_trusted_community_reports(COMMUNITY_REPORTS_FILE)
+            routes = GRAPH.alternatives(start_node, destination_node, profile, count, reports)
+            valid_routes = [serialize_route_with_community(route, start, destination, profile, snap_warnings, reports, report_source, report_warning)
+                for route in routes if GRAPH.validate_route(route, start_node, destination_node)[0]]
             if not valid_routes:
                 self._send(422, {"error": "No complete pedestrian route was found for this profile"})
                 return
             self._send(200, {"routes": valid_routes, "requested": {"start": start, "destination": destination}})
+        except AuthenticationError as error:
+            self._send(401, {"error": str(error)})
+        except AuthorizationError as error:
+            self._send(403, {"error": str(error)})
+        except ReportNotFoundError as error:
+            self._send(404, {"error": str(error)})
+        except ReportAlreadyReviewedError as error:
+            self._send(409, {"error": str(error)})
         except (ValueError, json.JSONDecodeError) as error:
             self._send(400, {"error": str(error)})
         except Exception as error:
