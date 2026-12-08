@@ -8,6 +8,11 @@ const MAX_PHOTOS = 5;
 const MAX_PHOTO_BYTES = 5 * 1024 * 1024;
 const PHOTO_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
 const PHOTO_EXTENSIONS = new Set(["jpg", "jpeg", "png", "webp"]);
+const API_BASE = (import.meta.env.VITE_ROUTING_API_URL || "").replace(/\/$/, "");
+
+function apiUrl(path) {
+  return `${API_BASE}${path}`;
+}
 
 function readLocal(key) {
   try { return JSON.parse(localStorage.getItem(key) || "[]"); } catch { return []; }
@@ -38,22 +43,30 @@ function publicReport(report) {
     && inMangaloreBbox(Number(report.latitude), Number(report.longitude));
 }
 
-export function subscribeCommunityReports(onChange, onError) {
+export function subscribeCommunityReports(onChange, onError, onStatus) {
   let active = true;
   const load = async () => {
     try {
-      const response = await fetch("/api/community", { headers: { Accept: "application/json" } });
-      if (!response.ok) throw new Error(`Community service returned HTTP ${response.status}.`);
+      const response = await fetch(apiUrl("/api/community"), { headers: { Accept: "application/json" } });
+      if (!response.ok) throw new Error(`Community service returned HTTP ${response.status} at ${apiUrl("/api/community")}.`);
       const payload = await response.json();
       if (!active) return;
       const reports = Array.isArray(payload.reports) ? payload.reports.filter((item) => inMangaloreBbox(Number(item.latitude), Number(item.longitude))) : [];
       onChange(reports);
-      if (payload.available !== true && onError) onError(new Error(payload.warning || "Trusted live community data is unavailable."));
+      if (payload.available === true && payload.source === "firebase") {
+        onStatus?.({ source: "firebase", available: true, warning: null });
+        onError?.(null);
+      } else {
+        const warning = payload.warning || `Community source is ${payload.source || "unavailable"}.`;
+        onStatus?.({ source: payload.source || "unavailable", available: false, warning });
+        onError?.(new Error(warning));
+      }
     } catch (error) {
       if (!active) return;
       console.warn("Trusted live community updates unavailable; using local map data.", error);
       onChange(readLocal(REPORTS_KEY).filter(publicReport));
-      if (onError) onError(error);
+      onStatus?.({ source: "local_fallback", available: false, warning: error.message });
+      onError?.(error);
     }
   };
   load();
@@ -95,7 +108,7 @@ export async function submitCommunityReport(report) {
         });
         uploaded.push({ storagePath, originalName: file.name.replace(/[^A-Za-z0-9._ -]/g, "_").slice(0, 120), contentType: file.type, sizeBytes: file.size });
       }
-      const response = await fetch("/api/community", {
+    const response = await fetch(apiUrl("/api/community"), {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
         body: JSON.stringify({ ...payload, reportId, photos: uploaded }),
