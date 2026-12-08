@@ -4,10 +4,10 @@ AUXILIUM is an accessibility-aware pedestrian routing demo for Mangalore. It com
 
 ## Run locally
 
-From the repository root, start the routing API:
+From the repository root, start the routing API. This uses the project `.venv`, loads the gitignored `backend/.env`, and refuses to start a second listener on port 8000:
 
-```bash
-python -m backend.server
+```powershell
+.\scripts\start_backend.ps1
 ```
 
 In another terminal, start the frontend:
@@ -17,6 +17,8 @@ cd frontend
 npm install
 npm run dev
 ```
+
+The backend-only `backend/.env` must contain `FIREBASE_ADMIN_PROJECT_ID=auxilium-d1311` and a valid `GOOGLE_APPLICATION_CREDENTIALS` path. Restart the backend after changing it; Firebase Admin initialization is intentionally process-scoped.
 
 Open the local Vite URL shown in the terminal. Select two points on the map to request a route.
 

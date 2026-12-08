@@ -54,10 +54,15 @@ class ReportAlreadyReviewedError(RuntimeError):
 def firebase_admin_config_status():
     """Return non-secret information about whether Admin loading is configured."""
     adc_path = Path(os.getenv("APPDATA", "")) / "gcloud" / "application_default_credentials.json"
+    credential_value = os.getenv("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
+    credential_path = Path(credential_value).expanduser() if credential_value else None
+    project_id = os.getenv("FIREBASE_ADMIN_PROJECT_ID") or os.getenv("GOOGLE_CLOUD_PROJECT") or os.getenv("GCLOUD_PROJECT")
     return {
         "package_installed": __import__("importlib.util").util.find_spec("firebase_admin") is not None,
-        "credentials_configured": bool(os.getenv("GOOGLE_APPLICATION_CREDENTIALS")) or adc_path.exists(),
-        "project_configured": bool(os.getenv("FIREBASE_ADMIN_PROJECT_ID") or os.getenv("GOOGLE_CLOUD_PROJECT") or os.getenv("GCLOUD_PROJECT")),
+        "credentials_configured": bool(credential_path and credential_path.is_file()) or adc_path.is_file(),
+        "credential_file_exists": bool(credential_path and credential_path.is_file()),
+        "project_configured": bool(project_id),
+        "project_matches_expected": project_id in {None, "auxilium-d1311"},
     }
 
 
@@ -68,8 +73,14 @@ def load_firebase_admin_reports():
     and tests work without Firebase credentials or network access.
     """
     config = firebase_admin_config_status()
+    credentials_value = os.getenv("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
+    credentials_path = Path(credentials_value).expanduser() if credentials_value else None
     credentials_configured = config["credentials_configured"]
     project_id = os.getenv("FIREBASE_ADMIN_PROJECT_ID") or os.getenv("GOOGLE_CLOUD_PROJECT") or os.getenv("GCLOUD_PROJECT")
+    if credentials_value and not credentials_path.is_file():
+        return [], False, "Firebase Admin credential file was not found at the configured backend path."
+    if not config["project_matches_expected"]:
+        return [], False, "Firebase Admin project configuration does not match auxilium-d1311."
     if not credentials_configured and not project_id:
         return [], False, "Firebase Admin credentials are not configured. Set GOOGLE_APPLICATION_CREDENTIALS and FIREBASE_ADMIN_PROJECT_ID, or configure an explicit ADC project."
     try:
@@ -87,7 +98,7 @@ def load_firebase_admin_reports():
 
 def _firebase_modules():
     import firebase_admin
-    from firebase_admin import auth, firestore
+    from firebase_admin import auth, credentials, firestore
 
     try:
         app = firebase_admin.get_app()
@@ -95,7 +106,12 @@ def _firebase_modules():
         project_id = os.getenv("FIREBASE_ADMIN_PROJECT_ID") or os.getenv("GOOGLE_CLOUD_PROJECT") or os.getenv("GCLOUD_PROJECT")
         storage_bucket = os.getenv("FIREBASE_STORAGE_BUCKET")
         options = {key: value for key, value in {"projectId": project_id, "storageBucket": storage_bucket}.items() if value}
-        app = firebase_admin.initialize_app(options=options or None)
+        credential_path = os.getenv("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
+        credential = credentials.Certificate(credential_path) if credential_path else None
+        credential_project = getattr(credential, "project_id", None)
+        if credential_project and project_id and credential_project != project_id:
+            raise ValueError("Firebase Admin credential project does not match the configured project.")
+        app = firebase_admin.initialize_app(credential=credential, options=options or None)
     return auth, firestore, app
 
 

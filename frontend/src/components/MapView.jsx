@@ -174,7 +174,6 @@ function MapView({ profile, canReview = false, onRouteChange }) {
   const [communitySaving, setCommunitySaving] = useState(false);
   const [evidence, setEvidence] = useState([]);
   const [osmPaths, setOsmPaths] = useState([]);
-  const [dataStatus, setDataStatus] = useState(null);
   const [reviewDecisions, setReviewDecisions] = useState(() => {
     try {
       const stored = JSON.parse(localStorage.getItem("auxilium-review-decisions") || "{}");
@@ -207,17 +206,8 @@ function MapView({ profile, canReview = false, onRouteChange }) {
 
   useEffect(() => subscribeCommunityReports(
     setCommunityReports,
-    () => setCommunityError("Live community updates are unavailable; showing local map data."),
+    (error) => setCommunityError(error ? `Live community updates unavailable; showing local map data. (${error.message})` : ""),
   ), []);
-
-  useEffect(() => {
-    let active = true;
-    fetch("/api/status")
-      .then((response) => response.ok ? response.json() : null)
-      .then((status) => { if (active && status) setDataStatus(status); })
-      .catch(() => { if (active) setDataStatus(null); });
-    return () => { active = false; };
-  }, []);
 
   async function reviewEvidence(evidenceId, decision, notes = reviewDecisions[evidenceId]?.notes || "") {
     if (!canReview) {
@@ -551,7 +541,6 @@ function MapView({ profile, canReview = false, onRouteChange }) {
     </MapContainer>
     <div className="location-controls">
       <DestinationSearch onSelect={selectSearchedDestination} />
-      {dataStatus?.coverage && <div className="data-status" role="status"><strong>Data status</strong><span>{dataStatus.coverage.total_images_analyzed_successfully || 0}/{dataStatus.coverage.total_images_discovered || 0} images analysed</span><span>{dataStatus.coverage.total_canonical_evidence_features || 0} evidence records · {dataStatus.coverage.remaining_pending_review_count || 0} Gemini reviews pending</span><small>AI evidence remains unverified until human review.</small></div>}
       <button type="button" className={tracking ? "location-button tracking" : "location-button"} onClick={() => { setLocationError(""); setTracking((active) => !active); }} aria-pressed={tracking}>{tracking ? "Stop live location" : "Use live location"}</button>
       {currentLocation && <button type="button" className="location-button secondary" onClick={useCurrentLocationAsStart}>Set as route start</button>}
       <button type="button" className="location-button secondary" onClick={openReportPanel}>Report a condition</button>
