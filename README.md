@@ -1,93 +1,143 @@
 # AUXILIUM
 
-AUXILIUM is an accessibility-aware pedestrian routing demo for Mangalore. It combines OSM pedestrian paths with Mapillary and Gemini accessibility observations, while keeping AI evidence subject to human review.
+AUXILIUM is an accessibility-aware pedestrian routing demo for Mangalore. It combines an OSM pedestrian graph with Mapillary/Gemini observations and community-reported conditions. AI observations remain unverified until human review.
 
-## Run locally
+## Architecture
 
-From the repository root, start the routing API. This uses the project `.venv`, loads the gitignored `backend/.env`, and refuses to start a second listener on port 8000:
+- `frontend/` — React, Vite, React Leaflet, Firebase client authentication and Storage uploads.
+- `backend/` — Python routing graph, trusted Firebase Admin community loading and protected moderation endpoints.
+- `api/` — Vercel serverless adapters for the same routing/community API surface.
+- `data-pipeline/` — OSM extraction, Mapillary inventory, Gemini analysis, evidence validation and review artifacts.
+- Firebase Auth — Google sign-in and ID tokens.
+- Firestore — user profiles, community reports, route requests and review decisions.
+- Firebase Storage — optional report photo evidence.
+
+Vercel is configured to build the frontend and serve the root `api/` adapters. The local Python server is used for development. No production URL or live production smoke-test result is recorded in this repository, so deployment reachability is currently UNVERIFIED.
+
+## Local setup (Windows PowerShell)
+
+Prerequisites: Node.js/npm, Python 3.11+ recommended, Firebase CLI only when deploying rules, and a Firebase project configured for Google sign-in, Firestore and optionally Storage.
+
+```powershell
+cd D:\AUXILIUM
+if (-not (Test-Path .venv\Scripts\python.exe)) { py -m venv .venv }
+& .\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
+npm --prefix frontend ci
+```
+
+Create `backend/.env` from `backend/.env.example`. It is backend-only and must contain `FIREBASE_ADMIN_PROJECT_ID` and either a valid `GOOGLE_APPLICATION_CREDENTIALS` path or configured Application Default Credentials. Never put service-account JSON, private keys or `GOOGLE_APPLICATION_CREDENTIALS` in frontend variables.
+
+Create `frontend/.env.local` from `frontend/.env.example` with public Firebase web-app values. Leave `VITE_ROUTING_API_URL` empty for the local Vite `/api` proxy. Set it only for a separately deployed backend.
+
+Start services in two terminals:
 
 ```powershell
 .\scripts\start_backend.ps1
+npm --prefix frontend run dev
 ```
 
-In another terminal, start the frontend:
+Open the Vite URL shown by npm. Firebase-disabled local demo mode is useful for UI demonstrations but is not production authentication or trusted cloud moderation.
 
-```bash
-cd frontend
-npm install
-npm run dev
+## Preflight and health checks
+
+Run the safe, read-only preflight before a demonstration:
+
+```powershell
+.\scripts\demo_preflight.ps1
 ```
 
-The backend-only `backend/.env` must contain `FIREBASE_ADMIN_PROJECT_ID=auxilium-d1311` and a valid `GOOGLE_APPLICATION_CREDENTIALS` path. Restart the backend after changing it; Firebase Admin initialization is intentionally process-scoped.
+It reports PASS, WARNING or FAIL, does not print secrets and never stops processes. Manual checks:
 
-Open the local Vite URL shown in the terminal. Select two points on the map to request a route.
+For optional production smoke checks, set `AUXILIUM_PRODUCTION_FRONTEND_URL` and `AUXILIUM_PRODUCTION_API_URL`, then run:
 
-## Main components
-
-- `frontend/` — React, Vite and Leaflet map application.
-- `backend/` — accessibility-aware pedestrian graph and route API.
-- `data-pipeline/` — OSM extraction, Mapillary/Gemini evidence, matching and review artifacts.
-- `api/` — Vercel production adapters for `/api/routes` and `/api/health`.
-- `firestore.rules` — owner-scoped Firebase Auth and review access rules.
-
-## Profiles
-
-- **General** uses valid pedestrian paths without accessibility filtering.
-- **Wheelchair** excludes confirmed barriers and cautiously ranks unknown conditions.
-- **Walking support** applies walking-specific costs for stairs, inclines and difficult surfaces.
-
-AI observations remain unverified until a human reviewer accepts, rejects or flags them.
-
-## Community updates and route requests
-
-Signed-in users can report construction, blocked paths, surface hazards and other local conditions from the map. New reports start as pending; published or verified reports are displayed as map markers and applied by the backend to route costs and warnings. Users can also select a start and destination and submit a request for a missing pedestrian connection.
-
-Community reports are stored in the Firestore `communityReports` collection and missing-route requests in `routeRequests`. Deploy `firestore.rules` after enabling Firebase so authenticated submissions are accepted. Local demo mode stores submissions in browser storage.
-
-Community conditions are also passed to the routing backend. The server trust policy accepts only active `published` or `verified` reports, ignores `pending`, `rejected` and expired reports, deduplicates report IDs, and applies bounded severity/category/age costs within 70 metres of a route segment. These are route warnings and recommendation costs only; they never become confirmed accessibility evidence. For offline development, place a JSON array (or `{ "reports": [] }`) at `data-pipeline/output/community_reports.json`. The frontend request feed remains supported when Firebase is unavailable.
-
-Reviewer controls are enabled only for Firebase users with the server-issued `reviewer` or `admin` custom claim. Set those claims through a trusted administrative process; do not add a role field from the browser or user profile. The optional backend Firebase Admin integration uses `GOOGLE_APPLICATION_CREDENTIALS` or application default credentials and reads the `communityReports` collection server-side. Without Admin credentials, the backend explicitly reports unavailable trusted community data and does not use browser-supplied moderation status for routing.
-
-Administrator moderation is claim-protected. Configure the two approved administrator emails only in the backend environment variable `AUXILIUM_ADMIN_EMAILS` (comma-separated; never in `frontend/.env*`), then run `python -m backend.bootstrap_admin --dry-run` followed by `python -m backend.bootstrap_admin --apply` using the intended Firebase Admin credentials. Users must sign out and back in after claims change so Firebase issues a fresh ID token. The protected dashboard is served through `/api/admin/community-reports`; the backend returns 401 without a token and 403 without the trusted `admin: true` claim. To revoke a claim, remove the email from the backend secret and run `python -m backend.bootstrap_admin --revoke <email> --apply`.
-
-## Firebase
-
-Set these variables in `frontend/.env.local` or the deployment environment:
-
-```text
-VITE_FIREBASE_API_KEY=
-VITE_FIREBASE_AUTH_DOMAIN=
-VITE_FIREBASE_PROJECT_ID=
-VITE_FIREBASE_STORAGE_BUCKET=
-VITE_FIREBASE_MESSAGING_SENDER_ID=
-VITE_FIREBASE_APP_ID=
+```powershell
+.\scripts\demo_preflight.ps1 -Production
 ```
 
-Without Firebase configuration, the app opens in local demo mode and stores review decisions in browser storage. Deploy rules after configuring Firebase:
-
-```bash
-firebase deploy --only firestore:rules
+```powershell
+Invoke-WebRequest http://127.0.0.1:8000/api/health
+Invoke-WebRequest http://127.0.0.1:8000/api/status
+Invoke-WebRequest http://127.0.0.1:8000/api/community
 ```
 
-## Vercel deployment
+The community response is trusted only when it reports `source: firebase` and `available: true`. Local JSON is an explicit development fallback only.
 
-Keep the Vercel Root Directory at the repository root. Use:
+## User and moderation workflow
 
-```text
-Framework Preset: Vite
-Install Command: npm --prefix frontend ci
-Build Command: npm --prefix frontend run build
-Output Directory: frontend/dist
+1. Sign in with Google or open local demo mode.
+2. Choose General, Wheelchair or Walking support.
+3. Click the map once for start and again for destination, or use bounded Mangalore search.
+4. Review route alternatives, accessibility warnings and trusted community conditions.
+5. Use current location after granting browser GPS permission.
+6. Submit a report with a required location; photos are optional and require Firebase Storage.
+
+Reports start as pending. Only trusted published/verified reports appear on the public map and affect backend route warnings/costs. Pending, rejected and expired reports are excluded.
+
+Location search requests English results from Nominatim. Exact addresses and establishments retain an exact destination marker; locality/road/area results use provider-supplied bounds when available and clearly show that routing uses the returned centre point. Manual map selections remain exact. Live location is opt-in and reports a request, success, denial or failure state rather than continuously claiming an update is in progress. Missing-route requests validate both points and show a confirmed submission message.
+
+Admin allowlisted emails belong only in backend `AUXILIUM_ADMIN_EMAILS`. Bootstrap claims with trusted Admin credentials:
+
+```powershell
+& .\.venv\Scripts\python.exe -m backend.bootstrap_admin --dry-run
+& .\.venv\Scripts\python.exe -m backend.bootstrap_admin --apply
 ```
 
-The root `api/` directory provides the production routing endpoints. Leave `VITE_ROUTING_API_URL` unset when frontend and API share the same Vercel deployment.
+After claims change, sign out and sign in again. The frontend is only a presentation gate; every admin endpoint verifies the Firebase ID token and `admin: true` server-side. The backend returns 401 for missing/invalid authentication and 403 for authenticated non-admin users.
 
-## Tests
+## Data and evidence policy
 
-```bash
-python -m unittest discover -s backend/tests -v
-python -m unittest discover -s data-pipeline/tests -v
-cd frontend && npm run build && npm run lint
+OSM paths are the routing base. Mapillary/Gemini observations are structured evidence, not automatic accessibility truth. Unknown and unverified observations remain `needs_review`; they cannot alone prove a route is accessible. Community reports affect route warnings and bounded costs only after trusted publication/verification and never become AI/OSM evidence.
+
+Mobility profiles are sent to the backend on every route request. General uses baseline pedestrian travel time; Wheelchair avoids verified inaccessible edges and penalizes stairs, difficult surfaces, steep inclines and unknown attributes; Walking support applies lower penalties to stairs, inclines and uneven surfaces. In the current Mangalore graph, `osm_way_1459470346` is a real unverified `steps` edge whose computed cost differs by profile. This demonstrates profile-aware edge evaluation, but does not by itself prove that every final origin/destination pair will select a different route.
+
+The Mangalore inventory contains 541 discovered Mapillary images with persisted analysis progress. Do not reprocess or regenerate that data for a normal demo.
+
+## Firebase and deployment
+
+Set public `VITE_FIREBASE_*` values in `frontend/.env.local` or Vercel environment variables. Keep Firebase Admin credentials server-side only. Deploy rules when appropriate:
+
+```powershell
+firebase deploy --only firestore:rules,storage
 ```
 
-The 50 metre evidence-to-OSM matching threshold is defined in `data-pipeline/accessibility_quality.py` and should remain unchanged.
+Repository Vercel settings are:
+
+- Root directory: repository root
+- Framework: Vite
+- Install: `npm --prefix frontend ci`
+- Build: `npm --prefix frontend run build`
+- Output: `frontend/dist`
+- API adapters: root `api/`
+
+For a same-origin Vercel deployment, leave `VITE_ROUTING_API_URL` empty. Configure Firebase Authorized Domains with the final Vercel hostname. This repository does not contain a verified Vercel URL, production environment values or a separately hosted Python backend; those remain BLOCKED until deployment owner configuration and smoke testing are completed.
+
+## Testing
+
+```powershell
+& .\.venv\Scripts\python.exe -m unittest discover -s backend/tests -p 'test*.py' -v
+& .\.venv\Scripts\python.exe -m unittest discover -s data-pipeline/tests -p 'test*.py' -v
+& .\.venv\Scripts\python.exe -m compileall -q backend api
+npm --prefix frontend run lint
+npm --prefix frontend run build
+git diff --check
+```
+
+The frontend build may report a bundle-size warning; that is a performance warning, not a failed build.
+
+## Troubleshooting
+
+- Port 8000 conflict: stop the intended old AUXILIUM backend, then rerun `scripts/start_backend.ps1`; it refuses to overwrite an existing listener.
+- API 502: verify `/api/health`, restart the backend, and keep the Vite proxy on `127.0.0.1:8000`.
+- API 401/403: sign in again and verify the server-issued claim. Do not trust a frontend role.
+- Firebase Admin unavailable: check backend-only project/credential configuration without printing credential contents.
+- Storage upload error: verify Storage, bucket configuration, rules and ownership of the upload path.
+- Live community unavailable: inspect `/api/community`; local fallback is expected only when trusted Firebase is genuinely unavailable.
+- Admin moderation transaction error: restart the backend after code changes; moderation uses a fresh Firestore transactional wrapper for every decision.
+
+## Known limitations and future work
+
+- Production Vercel/API/Firebase end-to-end verification is not complete in this repository.
+- Gemini output and human review remain separate; AI output is not a confirmed accessibility guarantee.
+- Nominatim search depends on network availability and usage policy.
+- GPS, Firebase Auth, Storage and Google sign-in require browser permissions and configured domains.
+- Future work includes browser E2E tests, production monitoring and API rate limiting.

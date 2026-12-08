@@ -49,7 +49,7 @@ function LocationTracker({ enabled, onLocation, onError }) {
   return null;
 }
 
-function DestinationSearch({ onSelect }) {
+function DestinationSearch({ onSelect, onClear, hasSelection }) {
   const [query, setQuery] = useState("");
   const [results, setResults] = useState([]);
   const [loading, setLoading] = useState(false);
@@ -70,12 +70,27 @@ function DestinationSearch({ onSelect }) {
         format: "jsonv2",
         limit: "5",
         bounded: "1",
+        "accept-language": "en",
+        countrycodes: "in",
         viewbox: "74.78,13.00,75.05,12.80",
       });
-      const response = await fetch(`https://nominatim.openstreetmap.org/search?${params}`);
+      const response = await fetch(`https://nominatim.openstreetmap.org/search?${params}`, { headers: { "Accept-Language": "en" } });
       if (!response.ok) throw new Error("Destination search is temporarily unavailable.");
       const data = await response.json();
-      const next = data.map((item) => ({ label: item.display_name, latitude: Number(item.lat), longitude: Number(item.lon) }))
+      const next = data.map((item) => {
+        const type = String(item.type || "").toLowerCase();
+        const addressType = String(item.addresstype || "").toLowerCase();
+        const approximateTypes = new Set(["city", "town", "village", "suburb", "neighbourhood", "quarter", "hamlet", "locality", "county", "state", "region", "municipality", "road", "residential", "highway"]);
+        const precision = approximateTypes.has(type) || approximateTypes.has(addressType) ? "approximate" : "exact";
+        const rawBounds = Array.isArray(item.boundingbox) ? item.boundingbox.map(Number) : [];
+        const hasBounds = rawBounds.length === 4 && rawBounds.every(Number.isFinite) && rawBounds[0] <= rawBounds[1] && rawBounds[2] <= rawBounds[3];
+        const bounds = hasBounds ? [[rawBounds[0], rawBounds[2]], [rawBounds[1], rawBounds[3]]] : null;
+        const center = [Number(item.lat), Number(item.lon)];
+        const radiusMeters = precision === "approximate" && bounds
+          ? Math.max(...bounds.flatMap(([latitude, longitude]) => [distanceMeters(center, [latitude, longitude])]))
+          : null;
+        return { label: item.display_name, latitude: center[0], longitude: center[1], precision, bounds, radiusMeters };
+      })
         .filter((item) => Number.isFinite(item.latitude) && Number.isFinite(item.longitude)
           && item.latitude >= 12.80 && item.latitude <= 13.00 && item.longitude >= 74.78 && item.longitude <= 75.05);
       setResults(next);
@@ -92,6 +107,7 @@ function DestinationSearch({ onSelect }) {
     <form onSubmit={search}>
       <input aria-label="Search destination" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search a Mangalore destination" />
       <button type="submit" disabled={loading}>{loading ? "…" : "Search"}</button>
+      {(hasSelection || query || results.length > 0 || error) && <button type="button" className="clear-control search-clear" onClick={onClear} aria-label="Clear search" title="Clear search">×</button>}
     </form>
     {error && <p role="status">{error}</p>}
     {results.length > 0 && <ul aria-label="Destination search results">{results.map((result) => <li key={`${result.latitude}-${result.longitude}-${result.label}`}><button type="button" onClick={() => { onSelect(result); setResults([]); setQuery(result.label); }}>{result.label}</button></li>)}</ul>}
@@ -151,9 +167,13 @@ function OSMPathOverlay({ paths }) {
 function MapView({ profile, canReview = false, onRouteChange }) {
   const [start, setStart] = useState(null);
   const [destination, setDestination] = useState(null);
+  const [destinationDetails, setDestinationDetails] = useState(null);
+  const [searchSelected, setSearchSelected] = useState(false);
+  const [searchResetToken, setSearchResetToken] = useState(0);
   const [routes, setRoutes] = useState([]);
   const [selectedRouteIndex, setSelectedRouteIndex] = useState(0);
   const [tracking, setTracking] = useState(false);
+  const [locationLoading, setLocationLoading] = useState(false);
   const [currentLocation, setCurrentLocation] = useState(null);
   const [mapFocusPoint, setMapFocusPoint] = useState(null);
   const [locationError, setLocationError] = useState("");
@@ -172,6 +192,7 @@ function MapView({ profile, canReview = false, onRouteChange }) {
   const [photoError, setPhotoError] = useState("");
   const [requestDetails, setRequestDetails] = useState("");
   const [communitySaving, setCommunitySaving] = useState(false);
+  const [routeRequestSaving, setRouteRequestSaving] = useState(false);
   const [evidence, setEvidence] = useState([]);
   const [osmPaths, setOsmPaths] = useState([]);
   const [reviewDecisions, setReviewDecisions] = useState(() => {
@@ -256,10 +277,12 @@ function MapView({ profile, canReview = false, onRouteChange }) {
 
   const handleLocationUpdate = useCallback((location) => {
     setCurrentLocation(location);
+    setLocationLoading(false);
     setMapFocusPoint(location.point);
     setLocationError("");
   }, []);
   const handleLocationError = useCallback((message) => {
+    setLocationLoading(false);
     setLocationError(message);
     setTracking(false);
   }, []);
@@ -317,11 +340,16 @@ function MapView({ profile, canReview = false, onRouteChange }) {
     if (!start || destination) {
       setStart(location);
       setDestination(null);
+      setDestinationDetails(null);
+      setSearchSelected(false);
+      setSearchResetToken((token) => token + 1);
       setRoutes([]);
       setRouteError("");
       onRouteChange(null);
     } else {
       setDestination(location);
+      setDestinationDetails({ precision: "exact" });
+      setSearchSelected(false);
     }
   }
 
@@ -336,6 +364,9 @@ function MapView({ profile, canReview = false, onRouteChange }) {
     if (!currentLocation) return;
     setStart(currentLocation.point);
     setDestination(null);
+    setDestinationDetails(null);
+    setSearchSelected(false);
+    setSearchResetToken((token) => token + 1);
     setRoutes([]);
     onRouteChange(null);
   }
@@ -358,10 +389,36 @@ function MapView({ profile, canReview = false, onRouteChange }) {
     const point = [result.latitude, result.longitude];
     if (!start && currentLocation) setStart(currentLocation.point);
     setDestination(point);
+    setDestinationDetails(result);
+    setSearchSelected(true);
     setMapFocusPoint(point);
     setRoutes([]);
     setRouteError("");
     onRouteChange(null);
+  }
+
+  function clearStartPoint() {
+    setStart(null);
+    setRoutes([]);
+    setSelectedRouteIndex(0);
+    setRouteError("");
+    onRouteChange(null);
+  }
+
+  function clearDestinationPoint() {
+    setDestination(null);
+    setDestinationDetails(null);
+    setSearchSelected(false);
+    setSearchResetToken((token) => token + 1);
+    setRoutes([]);
+    setSelectedRouteIndex(0);
+    setRouteError("");
+    onRouteChange(null);
+  }
+
+  function clearSearchSelection() {
+    if (searchSelected) clearDestinationPoint();
+    else setSearchResetToken((token) => token + 1);
   }
 
   function applyReportPoint(point) {
@@ -482,16 +539,24 @@ function MapView({ profile, canReview = false, onRouteChange }) {
 
   async function handleRouteRequestSubmit(event) {
     event.preventDefault();
-    if (!start || !destination) return;
-    setCommunitySaving(true);
+    if (!start || !destination) {
+      setCommunityError("Select a start and destination on the map before requesting a missing route.");
+      return;
+    }
+    if (!requestDetails.trim()) {
+      setCommunityError("Explain why this missing route is needed.");
+      return;
+    }
+    setRouteRequestSaving(true);
     setCommunityError("");
     try {
-      await submitRouteRequest({ details: requestDetails, start: { latitude: start[0], longitude: start[1] }, destination: { latitude: destination[0], longitude: destination[1] } });
+      await submitRouteRequest({ details: requestDetails, profile, start: { latitude: start[0], longitude: start[1] }, destination: { latitude: destination[0], longitude: destination[1] } });
       setRequestDetails("");
       setCommunityPanel(null);
+      setCommunitySuccess("Route request submitted successfully.");
     } catch (error) {
       setCommunityError(error.message || "The route request could not be submitted.");
-    } finally { setCommunitySaving(false); }
+    } finally { setRouteRequestSaving(false); }
   }
 
   return <div className="map-canvas">
@@ -501,7 +566,9 @@ function MapView({ profile, canReview = false, onRouteChange }) {
       <MapViewportController focusPoint={mapFocusPoint} />
       <LocationTracker enabled={tracking} onLocation={handleLocationUpdate} onError={handleLocationError} />
       {start && <Marker position={start} icon={startIcon}><Popup>Start location</Popup></Marker>}
-      {destination && <Marker position={destination} icon={destinationIcon}><Popup>Destination</Popup></Marker>}
+      {destination && destinationDetails?.precision !== "approximate" && <Marker position={destination} icon={destinationIcon}><Popup>Exact destination</Popup></Marker>}
+      {destination && destinationDetails?.precision === "approximate" && destinationDetails.radiusMeters ? <Circle center={destination} radius={destinationDetails.radiusMeters} pathOptions={{ color: "#a52a2a", fillColor: "#a52a2a", fillOpacity: 0.1, weight: 2, dashArray: "6 5" }}><Popup>Approximate destination area. Routing uses the geocoder-provided centre point.</Popup></Circle> : null}
+      {destination && destinationDetails?.precision === "approximate" && !destinationDetails.radiusMeters && <CircleMarker center={destination} radius={10} pathOptions={{ color: "#fff", weight: 3, fillColor: "#a52a2a", fillOpacity: 0.9 }}><Popup>Approximate destination centre. The provider did not supply an area boundary.</Popup></CircleMarker>}
       {reportPoint && <Marker position={reportPoint} icon={reportPointIcon}><Popup>Selected report location</Popup></Marker>}
       {currentLocation && <>
         <Circle center={currentLocation.point} radius={currentLocation.accuracy} pathOptions={{ color: "#2351d8", fillColor: "#2351d8", fillOpacity: 0.12, weight: 1 }} />
@@ -540,13 +607,18 @@ function MapView({ profile, canReview = false, onRouteChange }) {
       {routes.map((route, index) => <Polyline key={`${index}-${route.distance}`} positions={route.points} eventHandlers={{ click: () => selectRoute(index) }} pathOptions={{ color: index === selectedRouteIndex ? "#2351d8" : "#68758a", weight: index === selectedRouteIndex ? 7 : 4, opacity: index === selectedRouteIndex ? 0.9 : 0.52 }} />)}
     </MapContainer>
     <div className="location-controls">
-      <DestinationSearch onSelect={selectSearchedDestination} />
-      <button type="button" className={tracking ? "location-button tracking" : "location-button"} onClick={() => { setLocationError(""); setTracking((active) => !active); }} aria-pressed={tracking}>{tracking ? "Stop live location" : "Use live location"}</button>
+      <DestinationSearch key={searchResetToken} onSelect={selectSearchedDestination} hasSelection={searchSelected} onClear={clearSearchSelection} />
+      {(start || destination) && <div className="selected-point-controls" aria-label="Selected route points">
+        {start && <div className="selected-point"><span>Start selected</span><button type="button" className="clear-control" onClick={clearStartPoint} aria-label="Clear start point" title="Clear start point">×</button></div>}
+        {destination && <div className="selected-point"><span>{destinationDetails?.precision === "approximate" ? "Approximate destination selected" : "Destination selected"}</span><button type="button" className="clear-control" onClick={clearDestinationPoint} aria-label="Clear destination" title="Clear destination">×</button></div>}
+      </div>}
+      <button type="button" className={tracking ? "location-button tracking" : "location-button"} onClick={() => { setLocationError(""); setTracking((active) => { setLocationLoading(!active); return !active; }); }} aria-pressed={tracking}>{tracking ? "Stop live location" : "Use live location"}</button>
       {currentLocation && <button type="button" className="location-button secondary" onClick={useCurrentLocationAsStart}>Set as route start</button>}
       <button type="button" className="location-button secondary" onClick={openReportPanel}>Report a condition</button>
       <button type="button" className="location-button secondary" onClick={openRouteRequestPanel}>Request a missing route</button>
-      <p className="location-status" aria-live="polite">{routeLoading ? "Calculating accessible route…" : routeError || reviewSyncError || locationError || (tracking ? "Updating your location…" : currentLocation ? "Location available" : "Location sharing is off")}</p>
+      <p className="location-status" aria-live="polite">{routeLoading ? "Calculating accessible route…" : routeError || reviewSyncError || locationError || (locationLoading ? "Requesting your location…" : tracking ? "Live location active" : currentLocation ? "Location available" : "Location sharing is off")}</p>
     </div>
+    {destinationDetails?.precision === "approximate" && <p className="destination-precision" role="status">Approximate destination area. The route uses the provider's centre point.</p>}
     {routes.length > 1 && <section className="route-options" aria-label="Alternative routes">
       <p>Route options</p>
       {routes.map((route, index) => <button key={`${index}-${route.distance}`} type="button" className={index === selectedRouteIndex ? "route-option selected" : "route-option"} onClick={() => selectRoute(index)} aria-pressed={index === selectedRouteIndex}>
@@ -577,7 +649,7 @@ function MapView({ profile, canReview = false, onRouteChange }) {
       <button className="community-close" type="button" onClick={() => setCommunityPanel(null)} aria-label="Close">×</button>
       <p className="eyebrow">Crowd-sourced request</p><h2>Add a route</h2>
       <p className="community-copy">Request a pedestrian connection that is missing from the current map. Select the start and destination first.</p>
-      <form onSubmit={handleRouteRequestSubmit} className="community-form"><label>Why is this route needed?<textarea required value={requestDetails} onChange={(event) => setRequestDetails(event.target.value)} placeholder="There is a walkable connection through this area." /></label><button className="primary-button" type="submit" disabled={communitySaving || !start || !destination}>{communitySaving ? "Submitting…" : "Submit route request"}</button></form>
+      <form onSubmit={handleRouteRequestSubmit} className="community-form"><label>Why is this route needed?<textarea required value={requestDetails} onChange={(event) => setRequestDetails(event.target.value)} placeholder="There is a walkable connection through this area." /></label><button className="primary-button" type="submit" disabled={routeRequestSaving}>{routeRequestSaving ? "Submitting…" : "Submit route request"}</button></form>
     </section>}
     <p className="map-attribution">Map data © OpenStreetMap contributors · Evidence © Mapillary · Gemini observations are AI-generated and require human verification.</p>
   </div>;

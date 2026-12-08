@@ -1,5 +1,6 @@
 import os
 import unittest
+from datetime import datetime, timezone
 from unittest.mock import patch
 
 from backend.bootstrap_admin import allowlisted_emails
@@ -9,6 +10,8 @@ from backend.community import (
     load_trusted_community_reports,
     verify_admin_token,
     create_firebase_report,
+    _admin_report,
+    firestore_to_json,
 )
 
 
@@ -30,6 +33,22 @@ class FakeDocument:
 
     def set(self, payload):
         self.saved = payload
+
+
+class TimestampReportDocument:
+    id = "report-with-timestamp"
+
+    def to_dict(self):
+        return {
+            "status": "pending",
+            "createdAt": datetime(2026, 12, 8, 10, 20, tzinfo=timezone.utc),
+            "photos": [{"uploadedAt": datetime(2026, 12, 8, 10, 21, tzinfo=timezone.utc)}],
+        }
+
+
+class FailingDocument(FakeDocument):
+    def set(self, payload):
+        raise RuntimeError("synthetic Firestore write failure")
 
 
 class FakeCollection:
@@ -56,7 +75,56 @@ class FakeFirestore:
         return self.collection_instance
 
 
+class FakeModerationSnapshot:
+    exists = True
+
+    def to_dict(self):
+        return {"status": "pending", "title": "Road work"}
+
+
+class FakeModerationReference:
+    def get(self, transaction=None):
+        self.transaction = transaction
+        return FakeModerationSnapshot()
+
+
+class FakeModerationClient:
+    def __init__(self):
+        self.reference = FakeModerationReference()
+
+    def collection(self, name):
+        return self
+
+    def document(self, report_id):
+        self.report_id = report_id
+        return self.reference
+
+    def transaction(self):
+        return self
+
+    def update(self, reference, update):
+        self.update_payload = update
+
+
+class FakeTransactionalFirestore:
+    SERVER_TIMESTAMP = "server-time"
+
+    def __init__(self):
+        self.client_instance = FakeModerationClient()
+
+    def client(self):
+        return self.client_instance
+
+    def transactional(self, function):
+        return function
+
+
 class AdminTrustTests(unittest.TestCase):
+    def test_admin_report_serializes_nested_firestore_timestamps(self):
+        report = _admin_report(TimestampReportDocument())
+        self.assertEqual(report["createdAt"], "2026-12-08T10:20:00Z")
+        self.assertEqual(report["photos"][0]["uploadedAt"], "2026-12-08T10:21:00Z")
+
     def test_missing_token_is_401_class(self):
         with self.assertRaises(AuthenticationError):
             verify_admin_token("")
@@ -106,6 +174,25 @@ class AdminTrustTests(unittest.TestCase):
                     "type": "construction", "title": "Outside", "details": "Not in study area",
                     "severity": "low", "latitude": 91, "longitude": 74.81,
                 })
+
+    def test_failed_firestore_write_does_not_return_a_report(self):
+        firestore = FakeFirestore()
+        firestore.collection_instance.document_instance = FailingDocument()
+        with patch("backend.community._firebase_modules", return_value=(FakeAuth({"uid": "trusted-user"}), firestore, None)):
+            with self.assertRaises(RuntimeError):
+                create_firebase_report("user-token", {
+                    "type": "construction", "title": "Road work", "details": "Temporary barrier",
+                    "severity": "medium", "latitude": 12.9, "longitude": 74.81,
+                })
+
+    def test_moderation_uses_fresh_transaction_wrapper(self):
+        from backend.community import moderate_firebase_report
+        firestore = FakeTransactionalFirestore()
+        with patch("backend.community._firebase_modules", return_value=(FakeAuth({"uid": "admin-uid", "admin": True}), firestore, None)):
+            result = moderate_firebase_report("admin-token", "report-123456", "approve")
+        self.assertEqual(result["status"], "published")
+        self.assertEqual(firestore.client_instance.update_payload["reviewedBy"], "admin-uid")
+        self.assertEqual(firestore_to_json(result)["reviewedAt"], None)
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ from backend.community import (
     ReportAlreadyReviewedError,
     ReportNotFoundError,
     create_firebase_report,
+    firestore_to_json,
     load_all_firebase_reports,
     load_trusted_community_reports,
     moderate_firebase_report,
@@ -32,7 +33,7 @@ def serialize_route_with_community(route, start, destination, profile, snap_warn
 
 class handler(BaseHTTPRequestHandler):
     def _send(self, status, payload):
-        body = json.dumps(payload).encode()
+        body = json.dumps(firestore_to_json(payload), allow_nan=False).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Access-Control-Allow-Origin", os.getenv("AUXILIUM_CORS_ORIGIN", "http://localhost:5173"))
@@ -50,13 +51,16 @@ class handler(BaseHTTPRequestHandler):
             self._send(200, status_payload())
             return
         if self.path == "/api/community":
-            reports, source, warning = load_trusted_community_reports(COMMUNITY_REPORTS_FILE)
-            self._send(200, {
-                "reports": reports,
-                "source": source,
-                "available": source == "firebase",
-                "warning": warning,
-            })
+            try:
+                reports, source, warning = load_trusted_community_reports(COMMUNITY_REPORTS_FILE)
+                self._send(200, {
+                    "reports": reports,
+                    "source": source,
+                    "available": source == "firebase",
+                    "warning": warning,
+                })
+            except Exception:
+                self._send(503, {"error": "Trusted community data is temporarily unavailable."})
             return
         if self.path == "/api/admin/community-reports":
             try:
@@ -73,6 +77,8 @@ class handler(BaseHTTPRequestHandler):
                 self._send(401, {"error": str(error)})
             except AuthorizationError as error:
                 self._send(403, {"error": str(error)})
+            except Exception:
+                self._send(503, {"error": "Administrator report service is temporarily unavailable."})
             return
         self._send(404, {"error": "Not found"})
 
@@ -95,7 +101,7 @@ class handler(BaseHTTPRequestHandler):
                 authorization = self.headers.get("Authorization", "")
                 token = authorization[7:].strip() if authorization.startswith("Bearer ") else ""
                 report = create_firebase_report(token, request)
-                self._send(201, {"report": report})
+                self._send(201, {"report": report, "persistenceConfirmed": True})
                 return
             if self.path != "/api/routes":
                 self._send(404, {"error": "Not found"})

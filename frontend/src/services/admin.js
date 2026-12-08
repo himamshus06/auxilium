@@ -7,8 +7,13 @@ async function adminRequest(path, options = {}) {
     ...options,
     headers: { Accept: "application/json", "Content-Type": "application/json", Authorization: `Bearer ${token}`, ...(options.headers || {}) },
   });
-  const payload = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(payload.error || `Administrator request failed with HTTP ${response.status}.`);
+  const body = await response.text();
+  let payload = {};
+  try { payload = body ? JSON.parse(body) : {}; } catch { /* The proxy may return an HTML error page. */ }
+  if (!response.ok) {
+    const detail = payload.error || (body && !body.trim().startsWith("<") ? body.trim().slice(0, 240) : "");
+    throw new Error(detail || `Administrator request failed with HTTP ${response.status}. Check that the backend is running on 127.0.0.1:8000.`);
+  }
   return payload;
 }
 

@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useState } from "react";
-import { firebaseConfigured } from "./lib/firebase";
+import { auth, firebaseConfigured } from "./lib/firebase";
 import { createAppUser, loadUserProfile, loadUserRole, logOut, observeSession, saveUserProfile, signInWithGoogle } from "./services/auth";
+import ErrorBoundary from "./components/ErrorBoundary";
 
 const MapView = lazy(() => import("./components/MapView"));
 const AdminDashboard = lazy(() => import("./components/AdminDashboard"));
@@ -16,7 +17,9 @@ function App() {
   const [profileError, setProfileError] = useState("");
   const [mobileControlsOpen, setMobileControlsOpen] = useState(false);
   const [mobileTab, setMobileTab] = useState("accessibility");
-  const [adminPage, setAdminPage] = useState(false);
+  const [adminPage, setAdminPage] = useState(() => window.location.hash === "#admin");
+  const [adminLoading, setAdminLoading] = useState(false);
+  const [adminError, setAdminError] = useState("");
 
   useEffect(() => {
     if (!firebaseConfigured) return undefined;
@@ -28,7 +31,7 @@ function App() {
       }
       let role = "user";
       try {
-        role = await loadUserRole(firebaseUser);
+        role = await loadUserRole(firebaseUser, true);
       } catch {
         setAuthError("Signed in, but reviewer authorization could not be checked. Continuing as a regular user.");
       }
@@ -87,12 +90,42 @@ function App() {
   async function handleSignOut() {
     if (firebaseConfigured) await logOut();
     setProfilePage(false);
-    setUser(null);
+    closeAdminDashboard();
+    setUser(firebaseConfigured ? null : localDemoUser);
   }
 
-  function openLocalDemo() {
-    setAuthError("");
-    setUser(localDemoUser);
+  async function openAdminDashboard() {
+    setAdminError("");
+    if (!firebaseConfigured || !auth?.currentUser) {
+      setAdminError("An administrator Firebase session is required.");
+      return;
+    }
+    setAdminLoading(true);
+    try {
+      const role = await loadUserRole(auth.currentUser, true);
+      setUser((currentUser) => currentUser ? { ...currentUser, role } : currentUser);
+      if (role !== "admin") {
+        setAdminError("Your account is signed in but does not have administrator access.");
+        setAdminPage(true);
+        return;
+      }
+      openAdminRoute();
+    } catch (error) {
+      setAdminError(`Administrator access could not be verified: ${error.message}`);
+      openAdminRoute();
+    } finally {
+      setAdminLoading(false);
+    }
+  }
+
+  function openAdminRoute() {
+    window.history.replaceState(null, "", "#admin");
+    setAdminPage(true);
+  }
+
+  function closeAdminDashboard() {
+    window.history.replaceState(null, "", "#map");
+    setAdminPage(false);
   }
 
   async function saveProfileAndReturn() {
@@ -115,8 +148,7 @@ function App() {
         {authError && <p className="form-error" role="alert">{authError}</p>}
         {!firebaseConfigured && <p className="form-error" role="alert">Firebase is not configured; local demo mode is available on this device.</p>}
         <button className="google-button" type="button" onClick={handleGoogleSignIn} disabled={!firebaseConfigured}>Continue with Google</button>
-        <button className="primary-button" type="button" onClick={openLocalDemo}>Open local demo</button>
-        <p className="local-note">Google accounts and mobility profiles are stored securely through Firebase. Local demo mode uses this browser only.</p>
+        <p className="local-note">Your account and mobility profile are stored securely through Firebase.</p>
       </section>
       <aside className="auth-aside"><p>Accessible journeys begin with a route that considers you.</p></aside>
     </main>;
@@ -167,8 +199,10 @@ function App() {
     </main>;
   }
 
-  if (adminPage && user.role === "admin") {
-    return <Suspense fallback={<main className="auth-page"><section className="auth-panel"><p>Loading administrator dashboard…</p></section></main>}><AdminDashboard onClose={() => setAdminPage(false)} /></Suspense>;
+  if (adminPage) {
+    if (adminLoading) return <main className="auth-page"><section className="auth-panel"><p className="eyebrow">AUXILIUM</p><h1>Verifying administrator access…</h1></section></main>;
+    if (user.role !== "admin") return <main className="auth-page"><section className="auth-panel" role="alert"><p className="eyebrow">AUXILIUM</p><h1>Administrator access required</h1><p className="auth-intro">This account is not authorized to open the moderation dashboard.</p>{adminError && <p className="form-error">{adminError}</p>}<button className="primary-button" type="button" onClick={closeAdminDashboard}>Back to map</button></section></main>;
+    return <ErrorBoundary onClose={closeAdminDashboard} onRetry={() => openAdminDashboard()}><Suspense fallback={<main className="auth-page"><section className="auth-panel"><p className="eyebrow">AUXILIUM</p><h1>Loading administrator dashboard…</h1></section></main>}><AdminDashboard onClose={closeAdminDashboard} /></Suspense></ErrorBoundary>;
   }
 
   return <main className="map-page">
@@ -177,8 +211,7 @@ function App() {
       </Suspense>
     <header className="top-bar">
       <div className="brand"><span>AUXILIUM</span><small>Accessible routing</small></div>
-      <div className="map-search" aria-label="Route instructions">Select a start point, then select a destination on the map.</div>
-      <div className="top-actions"><button className="account-button" type="button" onClick={() => setProfilePage(true)}>{user.name}</button>{user.role === "admin" && <button className="account-button admin-button" type="button" onClick={() => setAdminPage(true)}>Admin</button>}</div>
+      <div className="top-actions"><button className="account-button" type="button" onClick={() => setProfilePage(true)}>{user.name}</button>{user.role === "admin" && <button className="account-button admin-button" type="button" onClick={openAdminDashboard} disabled={adminLoading}>{adminLoading ? "Checking…" : "Admin"}</button>}</div>
     </header>
     <section className="route-panel" aria-label="Route settings">
       <p className="eyebrow">Route preferences</p><h1>Plan your way</h1>

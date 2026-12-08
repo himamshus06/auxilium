@@ -1,0 +1,3 @@
+# Vercel's Python function builder installs dependencies from the repository
+# root. Keep the backend dependency source authoritative for local use.
+-r backend/requirements.txt
