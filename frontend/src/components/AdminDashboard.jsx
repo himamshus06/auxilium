@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { loadAdminReports, loadAdminRouteRequests, moderateAdminReport } from "../services/admin";
+import { loadAdminReports, loadAdminRouteRequests, moderateAdminReport, moderateAdminRouteRequest } from "../services/admin";
 
 function dateLabel(value) {
   if (!value) return "Date unavailable";
@@ -16,6 +16,7 @@ export default function AdminDashboard({ onClose }) {
   const [busyId, setBusyId] = useState("");
   const [hasLoaded, setHasLoaded] = useState(false);
   const [routeRequestError, setRouteRequestError] = useState("");
+  const [routeRequestNotice, setRouteRequestNotice] = useState("");
 
   async function refresh() {
     setLoading(true);
@@ -72,11 +73,39 @@ export default function AdminDashboard({ onClose }) {
     } catch (requestError) { setError(requestError.message); } finally { setBusyId(""); }
   }
 
+  async function moderateRouteRequest(request, decision) {
+    let rejectionReason = "";
+    if (decision === "reject") {
+      rejectionReason = window.prompt("Discard reason:", "") || "";
+    }
+    const action = decision === "approve" ? "allow" : "discard";
+    if (!window.confirm(`Confirm ${action} this route request?`)) return;
+    setBusyId(request.id);
+    setError("");
+    setRouteRequestError("");
+    setRouteRequestNotice("");
+    try {
+      const payload = await moderateAdminRouteRequest(request.id, decision, rejectionReason);
+      const updated = payload?.request;
+      if (updated?.id) {
+        setRouteRequests((prev) => prev.map((item) => (item.id === updated.id ? { ...item, ...updated } : item)));
+      }
+      const message = `Route request ${decision === "approve" ? "allowed" : "discarded"} successfully.`;
+      setNotice(message);
+      setRouteRequestNotice(message);
+      await refresh();
+    } catch (requestError) {
+      setError(requestError.message);
+      setRouteRequestError(requestError.message);
+    } finally { setBusyId(""); }
+  }
+
   const pending = reports.filter((report) => report.status === "pending");
   const approved = reports.filter((report) => report.status === "published" || report.status === "verified");
   const rejected = reports.filter((report) => report.status === "rejected");
   const reviewed = reports.filter((report) => report.status !== "pending");
-  const pendingRouteRequests = routeRequests.filter((request) => request.status === "pending");
+  const isPendingRouteRequest = (request) => !request.status || request.status === "pending";
+  const pendingRouteRequests = routeRequests.filter(isPendingRouteRequest);
   return <main className="admin-page">
     <header className="profile-page-header">
       <button className="text-button" type="button" onClick={onClose}>← Back to map</button>
@@ -108,17 +137,21 @@ export default function AdminDashboard({ onClose }) {
         <h2>Review history ({reviewed.length})</h2>
         <div className="admin-report-list">{reviewed.map((report) => <article className="admin-report history" key={report.id}><div className="admin-report-heading"><h3>{report.title || "Community report"}</h3><span>{report.status}</span></div><p>{report.rejectionReason || "Reviewed report"}</p><small>Reviewed {dateLabel(report.reviewedAt)} · reviewer recorded server-side</small></article>)}</div>
         <h2>Missing route requests</h2>
+        {routeRequestNotice && <p className="admin-notice" role="status">{routeRequestNotice}</p>}
         {routeRequestError ? <div className="admin-unavailable" role="alert"><p>{routeRequestError}</p><button className="secondary-button" type="button" onClick={refresh} disabled={loading}>Retry route requests</button></div> : <>
           <p className="profile-page-intro">Pending requests: {pendingRouteRequests.length} · Total submitted: {routeRequests.length}</p>
           <div className="admin-report-list">{routeRequests.length ? routeRequests.map((request) => {
             const start = request.start || {};
             const destination = request.destination || {};
             const pointLabel = (point) => Number.isFinite(Number(point.latitude)) && Number.isFinite(Number(point.longitude)) ? `${Number(point.latitude).toFixed(6)}, ${Number(point.longitude).toFixed(6)}` : "Location unavailable";
-            return <article className="admin-report" key={request.id}>
+            const isPending = isPendingRouteRequest(request);
+            return <article className={`admin-report${isPending ? "" : " history"}`} key={request.id}>
               <div className="admin-report-heading"><h3>Missing route request</h3><span>{request.status || "pending"}</span></div>
               <p>{request.details || "No description"}</p>
               <small>Profile: {request.profile || "general"} · submitted {dateLabel(request.createdAt)}</small>
               <small>Start: {pointLabel(start)} · Destination: {pointLabel(destination)}</small>
+              {!isPending && request.rejectionReason && <small>Discard reason: {request.rejectionReason}</small>}
+              {isPending && <div className="admin-report-actions"><button className="primary-button" type="button" disabled={busyId === request.id} onClick={() => moderateRouteRequest(request, "approve")}>Allow</button><button className="secondary-button" type="button" disabled={busyId === request.id} onClick={() => moderateRouteRequest(request, "reject")}>Discard</button></div>}
             </article>;
           }) : <p>No route requests have been submitted.</p>}</div>
         </>}

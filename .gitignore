@@ -1,6 +1,9 @@
 .env
 .env.*
 !.env.example
+*firebase-adminsdk*.json
+*service-account*.json
+auxilium-d1311-*.json
 __pycache__/
 *.py[cod]
 **/.env

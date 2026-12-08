@@ -1,3 +1,4 @@
-# Vercel's Python function builder installs dependencies from the repository
-# root. Keep the backend dependency source authoritative for local use.
--r backend/requirements.txt
+# Vercel's Python function builder installs dependencies from the repository root.
+# Keep in sync with backend/requirements.txt.
+firebase-admin>=7.8,<8
+python-dotenv>=1.0,<2

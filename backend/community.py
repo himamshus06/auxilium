@@ -7,6 +7,7 @@ explicit JSON fixture.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import uuid
@@ -58,16 +59,79 @@ class ReportAlreadyReviewedError(RuntimeError):
     pass
 
 
+def _adc_credentials_path() -> Path:
+    """Return the platform-appropriate gcloud ADC file path."""
+    appdata = os.getenv("APPDATA", "").strip()
+    if appdata:
+        return Path(appdata) / "gcloud" / "application_default_credentials.json"
+    config_dir = os.getenv("CLOUDSDK_CONFIG", "").strip()
+    if config_dir:
+        return Path(config_dir).expanduser() / "application_default_credentials.json"
+    return Path.home() / ".config" / "gcloud" / "application_default_credentials.json"
+
+
+def _configured_project_id() -> str | None:
+    return (
+        os.getenv("FIREBASE_ADMIN_PROJECT_ID")
+        or os.getenv("GOOGLE_CLOUD_PROJECT")
+        or os.getenv("GCLOUD_PROJECT")
+        or None
+    )
+
+
+def _inline_service_account_info() -> tuple[dict | None, str | None]:
+    """Parse inline service account credentials from env vars if provided.
+
+    Supports FIREBASE_SERVICE_ACCOUNT_JSON (raw JSON) or the split
+    FIREBASE_ADMIN_CLIENT_EMAIL + FIREBASE_ADMIN_PRIVATE_KEY pair for serverless
+    deployments such as Vercel.
+    """
+    raw_json = os.getenv("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip()
+    if raw_json:
+        try:
+            info = json.loads(raw_json)
+        except json.JSONDecodeError:
+            return None, "FIREBASE_SERVICE_ACCOUNT_JSON is not valid JSON."
+        if not isinstance(info, dict) or not info.get("private_key") or not info.get("client_email"):
+            return None, "FIREBASE_SERVICE_ACCOUNT_JSON is missing required service account fields."
+        info = dict(info)
+        info["private_key"] = str(info["private_key"]).replace("\\n", "\n")
+        return info, None
+
+    client_email = os.getenv("FIREBASE_ADMIN_CLIENT_EMAIL", "").strip()
+    private_key = os.getenv("FIREBASE_ADMIN_PRIVATE_KEY", "").strip()
+    if client_email or private_key:
+        if not (client_email and private_key):
+            return None, "Both FIREBASE_ADMIN_CLIENT_EMAIL and FIREBASE_ADMIN_PRIVATE_KEY must be set together."
+        project_id = _configured_project_id()
+        if not project_id:
+            return None, "FIREBASE_ADMIN_PROJECT_ID must be set with FIREBASE_ADMIN_CLIENT_EMAIL and FIREBASE_ADMIN_PRIVATE_KEY."
+        return {
+            "type": "service_account",
+            "project_id": project_id,
+            "client_email": client_email,
+            "private_key": private_key.replace("\\n", "\n"),
+            "token_uri": "https://oauth2.googleapis.com/token",
+        }, None
+
+    return None, None
+
+
 def firebase_admin_config_status():
     """Return non-secret information about whether Admin loading is configured."""
-    adc_path = Path(os.getenv("APPDATA", "")) / "gcloud" / "application_default_credentials.json"
+    adc_path = _adc_credentials_path()
     credential_value = os.getenv("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
     credential_path = Path(credential_value).expanduser() if credential_value else None
-    project_id = os.getenv("FIREBASE_ADMIN_PROJECT_ID") or os.getenv("GOOGLE_CLOUD_PROJECT") or os.getenv("GCLOUD_PROJECT")
+    inline_info, inline_error = _inline_service_account_info()
+    project_id = _configured_project_id() or (inline_info.get("project_id") if inline_info else None)
+    file_exists = bool(credential_path and credential_path.is_file())
+    inline_configured = bool(inline_info and not inline_error)
     return {
         "package_installed": __import__("importlib.util").util.find_spec("firebase_admin") is not None,
-        "credentials_configured": bool(credential_path and credential_path.is_file()) or adc_path.is_file(),
-        "credential_file_exists": bool(credential_path and credential_path.is_file()),
+        "credentials_configured": file_exists or inline_configured or adc_path.is_file(),
+        "credential_file_exists": file_exists,
+        "inline_credentials_configured": inline_configured,
+        "inline_credentials_error": inline_error,
         "project_configured": bool(project_id),
         "project_matches_expected": project_id in {None, "auxilium-d1311"},
     }
@@ -83,13 +147,15 @@ def load_firebase_admin_reports():
     credentials_value = os.getenv("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
     credentials_path = Path(credentials_value).expanduser() if credentials_value else None
     credentials_configured = config["credentials_configured"]
-    project_id = os.getenv("FIREBASE_ADMIN_PROJECT_ID") or os.getenv("GOOGLE_CLOUD_PROJECT") or os.getenv("GCLOUD_PROJECT")
+    project_id = _configured_project_id()
+    if config["inline_credentials_error"]:
+        return [], False, config["inline_credentials_error"]
     if credentials_value and not credentials_path.is_file():
         return [], False, "Firebase Admin credential file was not found at the configured backend path."
     if not config["project_matches_expected"]:
         return [], False, "Firebase Admin project configuration does not match auxilium-d1311."
     if not credentials_configured and not project_id:
-        return [], False, "Firebase Admin credentials are not configured. Set GOOGLE_APPLICATION_CREDENTIALS and FIREBASE_ADMIN_PROJECT_ID, or configure an explicit ADC project."
+        return [], False, "Firebase Admin credentials are not configured. Set GOOGLE_APPLICATION_CREDENTIALS and FIREBASE_ADMIN_PROJECT_ID, FIREBASE_SERVICE_ACCOUNT_JSON, or configure an explicit ADC project."
     try:
         _, firestore, _ = _firebase_modules()
         reports = []
@@ -98,6 +164,8 @@ def load_firebase_admin_reports():
         return reports, True, None
     except ModuleNotFoundError:
         return [], False, "Firebase Admin SDK is not installed in the active Python environment."
+    except ValueError as exc:
+        return [], False, str(exc)
     except Exception:
         # Do not expose credential or connection details to route clients.
         return [], True, "Trusted Firebase community data is unavailable."
@@ -110,14 +178,25 @@ def _firebase_modules():
     try:
         app = firebase_admin.get_app()
     except ValueError:
-        project_id = os.getenv("FIREBASE_ADMIN_PROJECT_ID") or os.getenv("GOOGLE_CLOUD_PROJECT") or os.getenv("GCLOUD_PROJECT")
+        project_id = _configured_project_id()
         storage_bucket = os.getenv("FIREBASE_STORAGE_BUCKET")
-        options = {key: value for key, value in {"projectId": project_id, "storageBucket": storage_bucket}.items() if value}
+        inline_info, inline_error = _inline_service_account_info()
+        if inline_error:
+            raise ValueError(inline_error)
         credential_path = os.getenv("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
-        credential = credentials.Certificate(credential_path) if credential_path else None
+        if inline_info is not None:
+            credential = credentials.Certificate(inline_info)
+        elif credential_path:
+            if not Path(credential_path).expanduser().is_file():
+                raise ValueError("Firebase Admin credential file was not found at the configured backend path.")
+            credential = credentials.Certificate(str(Path(credential_path).expanduser()))
+        else:
+            credential = None
         credential_project = getattr(credential, "project_id", None)
         if credential_project and project_id and credential_project != project_id:
             raise ValueError("Firebase Admin credential project does not match the configured project.")
+        effective_project = project_id or credential_project
+        options = {key: value for key, value in {"projectId": effective_project, "storageBucket": storage_bucket}.items() if value}
         app = firebase_admin.initialize_app(credential=credential, options=options or None)
     return auth, firestore, app
 
@@ -367,13 +446,18 @@ def load_all_firebase_route_requests():
         return [], False, "Trusted Firebase route-request data is unavailable."
 
 
-def moderate_firebase_report(id_token: str, report_id: str, decision: str, rejection_reason: str = ""):
-    """Atomically approve or reject a pending report using a fresh transaction.
-
-    The Firestore transactional wrapper owns begin / retry / commit / rollback.
-    This avoids reusing a transaction after commit and safely handles concurrent
-    moderation attempts on the same report.
-    """
+def _moderate_firebase_document(
+    id_token: str,
+    collection_name: str,
+    document_id: str,
+    decision: str,
+    approved_status: str,
+    not_found_message: str,
+    reviewed_message: str,
+    rejection_reason: str = "",
+    allow_missing_pending: bool = False,
+):
+    """Atomically approve or reject a pending Firestore document using a fresh transaction."""
     decoded = verify_admin_token(id_token)
     decision = str(decision or "").strip().lower()
     if decision not in {"approve", "reject"}:
@@ -381,21 +465,24 @@ def moderate_firebase_report(id_token: str, report_id: str, decision: str, rejec
     rejection_reason = str(rejection_reason or "").strip()
     if len(rejection_reason) > 500:
         raise ValueError("Rejection reason is too long.")
-    if not report_id or len(report_id) > 200:
-        raise ValueError("Report ID is invalid.")
+    if not document_id or len(document_id) > 200:
+        raise ValueError("Document ID is invalid.")
     _, firestore, _ = _firebase_modules()
     client = firestore.client()
-    reference = client.collection("communityReports").document(report_id)
+    reference = client.collection(collection_name).document(document_id)
+
     @firestore.transactional
     def apply_moderation(transaction):
         snapshot = reference.get(transaction=transaction)
         if not snapshot.exists:
-            raise ReportNotFoundError("Community report was not found.")
+            raise ReportNotFoundError(not_found_message)
         current = snapshot.to_dict() or {}
-        if str(current.get("status") or "").lower() != "pending":
-            raise ReportAlreadyReviewedError("This community report has already been reviewed.")
+        current_status = str(current.get("status") or "").strip().lower()
+        is_pending = current_status == "pending" or (allow_missing_pending and current_status == "")
+        if not is_pending:
+            raise ReportAlreadyReviewedError(reviewed_message)
         update = {
-            "status": "published" if decision == "approve" else "rejected",
+            "status": approved_status if decision == "approve" else "rejected",
             "reviewedBy": decoded["uid"],
             "reviewedAt": firestore.SERVER_TIMESTAMP,
             "updatedAt": firestore.SERVER_TIMESTAMP,
@@ -412,10 +499,39 @@ def moderate_firebase_report(id_token: str, report_id: str, decision: str, rejec
         persisted = reference.get().to_dict() or {}
     except Exception:
         persisted = {}
-    result = {"id": report_id, **current, **persisted, "status": update["status"], "reviewedBy": decoded["uid"]}
+    result = {"id": document_id, **current, **persisted, "status": update["status"], "reviewedBy": decoded["uid"]}
     if "reviewedAt" not in result:
         result["reviewedAt"] = None
     return result
+
+
+def moderate_firebase_report(id_token: str, report_id: str, decision: str, rejection_reason: str = ""):
+    """Atomically approve or reject a pending community report."""
+    return _moderate_firebase_document(
+        id_token,
+        "communityReports",
+        report_id,
+        decision,
+        "published",
+        "Community report was not found.",
+        "This community report has already been reviewed.",
+        rejection_reason,
+    )
+
+
+def moderate_firebase_route_request(id_token: str, request_id: str, decision: str, rejection_reason: str = ""):
+    """Atomically approve or discard a pending route request."""
+    return _moderate_firebase_document(
+        id_token,
+        "routeRequests",
+        request_id,
+        decision,
+        "approved",
+        "Route request was not found.",
+        "This route request has already been reviewed.",
+        rejection_reason,
+        allow_missing_pending=True,
+    )
 
 
 def load_trusted_community_reports(local_path: Path, now=None, firebase_loader=load_firebase_admin_reports):
