@@ -3,10 +3,26 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from backend.community import load_trusted_community_reports
+from datetime import date, datetime, timezone
+
+from backend.community import firestore_to_json, load_trusted_community_reports
 
 
 class CommunityTrustTests(unittest.TestCase):
+    def test_firestore_serializer_handles_nested_timestamps(self):
+        value = {
+            "createdAt": datetime(2026, 12, 8, 10, 20, tzinfo=timezone.utc),
+            "nested": [date(2026, 12, 8), {"updatedAt": datetime(2026, 12, 8, 10, 20)}],
+        }
+        self.assertEqual(firestore_to_json(value), {
+            "createdAt": "2026-12-08T10:20:00Z",
+            "nested": ["2026-12-08", {"updatedAt": "2026-12-08T10:20:00Z"}],
+        })
+
+    def test_firestore_serializer_rejects_unsupported_values(self):
+        with self.assertRaises(TypeError):
+            firestore_to_json(object())
+
     def test_firebase_source_controls_status(self):
         def trusted_loader():
             return [

@@ -1,7 +1,8 @@
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 import unittest
 
-from backend.routing import PedestrianGraph, normalize_community_reports
+from backend.routing import PedestrianGraph, load_graph, normalize_community_reports
 
 
 def feature(path_id, coordinates, **properties):
@@ -104,6 +105,20 @@ class RoutingTests(unittest.TestCase):
         without = graph.shortest_path(start, goal, "general")
         with_empty = graph.shortest_path(start, goal, "general", community_reports=[])
         self.assertEqual(without.cost, with_empty.cost)
+
+    def test_real_mangalore_steps_edge_has_profile_specific_costs(self):
+        root = Path(__file__).resolve().parents[2]
+        graph = load_graph(
+            root / "data-pipeline/output/pedestrian_paths.geojson",
+            root / "data-pipeline/output/mangalore_mapillary_accessibility.geojson",
+        )
+        edge = next(edge for edges in graph.adjacency.values() for edge in edges if edge.path_id == "osm_way_1459470346")
+        general = graph._edge_cost(edge, "general")[0]
+        wheelchair = graph._edge_cost(edge, "wheelchair")[0]
+        walking = graph._edge_cost(edge, "walking_difficulty")[0]
+        self.assertGreater(wheelchair, general)
+        self.assertGreater(walking, general)
+        self.assertEqual(edge.properties.get("highway"), "steps")
 
 
 if __name__ == "__main__":

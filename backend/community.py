@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 import re
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from .routing import load_community_reports, normalize_community_reports
@@ -237,20 +237,53 @@ def create_firebase_report(id_token: str, report: dict):
     return {"id": document.id, "type": report_type, "title": title, "details": details, "severity": severity, "latitude": latitude, "longitude": longitude, "status": "pending", "createdBy": decoded["uid"], "photos": photos}
 
 
-def _json_safe(value):
+def firestore_to_json(value):
+    """Convert Firestore values into deliberately JSON-compatible values.
+
+    This is the single response-boundary serializer for Firestore-backed API
+    payloads.  Unsupported values raise instead of being silently stringified,
+    so a schema regression cannot masquerade as a successful API response.
+    """
     if value is None or isinstance(value, (str, int, float, bool)):
         return value
-    if hasattr(value, "to_datetime"):
-        value = value.to_datetime()
-    if hasattr(value, "isoformat"):
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        else:
+            value = value.astimezone(timezone.utc)
+        return value.isoformat().replace("+00:00", "Z")
+    if isinstance(value, date):
         return value.isoformat()
-    return str(value)
+    if isinstance(value, dict):
+        return {str(key): firestore_to_json(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [firestore_to_json(item) for item in value]
+    # Firestore Timestamp-like values from older SDKs expose to_datetime().
+    to_datetime = getattr(value, "to_datetime", None)
+    if callable(to_datetime):
+        return firestore_to_json(to_datetime())
+    # DocumentReference values are safe to expose only as their document path.
+    if value.__class__.__name__.endswith("Reference") and hasattr(value, "path"):
+        return str(value.path)
+    # A snapshot may appear in a nested value in test or adapter code.
+    to_dict = getattr(value, "to_dict", None)
+    if callable(to_dict):
+        return firestore_to_json(to_dict())
+    raise TypeError(f"Unsupported Firestore response value: {type(value).__name__}")
+
+
+# Backward-compatible private name for existing callers/tests.
+_json_safe = firestore_to_json
 
 
 def _admin_report(document, bucket=None):
     data = document.to_dict() or {}
     photo_items = []
-    for photo in data.get("photos") or []:
+    raw_photos = data.get("photos") or []
+    if not isinstance(raw_photos, list):
+        raw_photos = []
+        data["photoDataWarning"] = "Photo metadata is malformed and was omitted."
+    for photo in raw_photos:
         item = dict(photo) if isinstance(photo, dict) else {"error": "Photo metadata is invalid."}
         if bucket and item.get("storagePath"):
             try:
@@ -278,14 +311,26 @@ def load_all_firebase_reports():
             bucket = _storage_bucket()
         except Exception:
             pass
-        reports = [_admin_report(document, bucket) for document in firestore.client().collection("communityReports").stream()]
-        return reports, True, None
+        reports = []
+        malformed_count = 0
+        for document in firestore.client().collection("communityReports").stream():
+            try:
+                reports.append(_admin_report(document, bucket))
+            except Exception:
+                malformed_count += 1
+        warning = f"{malformed_count} report could not be fully loaded." if malformed_count else None
+        return reports, True, warning
     except Exception:
         return [], False, "Trusted Firebase community data is unavailable."
 
 
 def moderate_firebase_report(id_token: str, report_id: str, decision: str, rejection_reason: str = ""):
-    """Atomically approve or reject a pending report using the trusted admin UID."""
+    """Atomically approve or reject a pending report using a fresh transaction.
+
+    The Firestore transactional wrapper owns begin / retry / commit / rollback.
+    This avoids reusing a transaction after commit and safely handles concurrent
+    moderation attempts on the same report.
+    """
     decoded = verify_admin_token(id_token)
     decision = str(decision or "").strip().lower()
     if decision not in {"approve", "reject"}:
@@ -298,26 +343,36 @@ def moderate_firebase_report(id_token: str, report_id: str, decision: str, rejec
     _, firestore, _ = _firebase_modules()
     client = firestore.client()
     reference = client.collection("communityReports").document(report_id)
-    transaction = client.transaction()
-    snapshot = reference.get(transaction=transaction)
-    if not snapshot.exists:
-        raise ReportNotFoundError("Community report was not found.")
-    current = snapshot.to_dict() or {}
-    if str(current.get("status") or "").lower() != "pending":
-        raise ReportAlreadyReviewedError("This community report has already been reviewed.")
-    update = {
-        "status": "published" if decision == "approve" else "rejected",
-        "reviewedBy": decoded["uid"],
-        "reviewedAt": firestore.SERVER_TIMESTAMP,
-        "updatedAt": firestore.SERVER_TIMESTAMP,
-    }
-    if decision == "reject":
-        update["rejectionReason"] = rejection_reason
-    else:
-        update["rejectionReason"] = None
-    transaction.update(reference, update)
-    transaction.commit()
-    return {"id": report_id, **current, **update, "status": update["status"], "reviewedBy": decoded["uid"]}
+    @firestore.transactional
+    def apply_moderation(transaction):
+        snapshot = reference.get(transaction=transaction)
+        if not snapshot.exists:
+            raise ReportNotFoundError("Community report was not found.")
+        current = snapshot.to_dict() or {}
+        if str(current.get("status") or "").lower() != "pending":
+            raise ReportAlreadyReviewedError("This community report has already been reviewed.")
+        update = {
+            "status": "published" if decision == "approve" else "rejected",
+            "reviewedBy": decoded["uid"],
+            "reviewedAt": firestore.SERVER_TIMESTAMP,
+            "updatedAt": firestore.SERVER_TIMESTAMP,
+            "rejectionReason": rejection_reason if decision == "reject" else None,
+        }
+        transaction.update(reference, update)
+        return current, update
+
+    current, update = apply_moderation(client.transaction())
+    # Read after the transaction so server timestamps are resolved by
+    # Firestore before the response is serialized.  The fallback keeps the
+    # local test adapter useful when it has no post-commit snapshot behavior.
+    try:
+        persisted = reference.get().to_dict() or {}
+    except Exception:
+        persisted = {}
+    result = {"id": report_id, **current, **persisted, "status": update["status"], "reviewedBy": decoded["uid"]}
+    if "reviewedAt" not in result:
+        result["reviewedAt"] = None
+    return result
 
 
 def load_trusted_community_reports(local_path: Path, now=None, firebase_loader=load_firebase_admin_reports):

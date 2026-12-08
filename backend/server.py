@@ -17,6 +17,7 @@ from .community import (
     load_all_firebase_reports,
     load_trusted_community_reports,
     moderate_firebase_report,
+    firestore_to_json,
 )
 from .routing import PROFILES, load_graph
 
@@ -56,7 +57,7 @@ def _point(value, name):
 
 class Handler(BaseHTTPRequestHandler):
     def _send(self, status, payload):
-        body = json.dumps(payload).encode()
+        body = json.dumps(firestore_to_json(payload), allow_nan=False).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -79,13 +80,16 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, status_payload())
             return
         if self.path == "/api/community":
-            reports, source, warning = load_trusted_community_reports(COMMUNITY_REPORTS_FILE)
-            self._send(200, {
-                "reports": reports,
-                "source": source,
-                "available": source == "firebase",
-                "warning": warning,
-            })
+            try:
+                reports, source, warning = load_trusted_community_reports(COMMUNITY_REPORTS_FILE)
+                self._send(200, {
+                    "reports": reports,
+                    "source": source,
+                    "available": source == "firebase",
+                    "warning": warning,
+                })
+            except Exception:
+                self._send(503, {"error": "Trusted community data is temporarily unavailable."})
             return
         if self.path == "/api/admin/community-reports":
             try:
@@ -101,6 +105,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(401, {"error": str(error)})
             except AuthorizationError as error:
                 self._send(403, {"error": str(error)})
+            except Exception:
+                self._send(503, {"error": "Administrator report service is temporarily unavailable."})
             return
         self._send(404, {"error": "Not found"})
 
@@ -143,7 +149,7 @@ class Handler(BaseHTTPRequestHandler):
             request = json.loads(self.rfile.read(size))
             if self.path == "/api/community":
                 report = create_firebase_report(self._bearer_token(), request)
-                self._send(201, {"report": report})
+                self._send(201, {"report": report, "persistenceConfirmed": True})
                 return
             profile = request.get("profile", "general")
             if profile not in PROFILES:

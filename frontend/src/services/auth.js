@@ -39,9 +39,9 @@ export function createAppUser(firebaseUser, profile = {}) {
   };
 }
 
-export async function loadUserRole(firebaseUser) {
+export async function loadUserRole(firebaseUser, forceRefresh = false) {
   requireAuth();
-  const token = await getIdTokenResult(firebaseUser);
+  const token = await getIdTokenResult(firebaseUser, forceRefresh);
   if (token.claims.admin === true) return "admin";
   if (token.claims.reviewer === true) return "reviewer";
   return "user";

@@ -1,6 +1,7 @@
 import { addDoc, collection, serverTimestamp } from "firebase/firestore";
 import { deleteObject, ref, uploadBytesResumable } from "firebase/storage";
 import { auth, db, firebaseConfigured, storage } from "../lib/firebase";
+import { normalizeRouteRequest } from "./routeRequest";
 
 const REPORTS_KEY = "auxilium-community-reports";
 const MANGALORE_BBOX = { west: 74.78, south: 12.80, east: 75.05, north: 13.00 };
@@ -20,16 +21,6 @@ function readLocal(key) {
 
 function writeLocal(key, value) {
   localStorage.setItem(key, JSON.stringify(value));
-}
-
-function normalizedTime(value) {
-  if (value && typeof value.toDate === "function") return value.toDate().toISOString();
-  if (value && typeof value.seconds === "number") return new Date(value.seconds * 1000).toISOString();
-  return value || null;
-}
-
-function normalizedReport(id, data) {
-  return { id, ...data, latitude: Number(data.latitude), longitude: Number(data.longitude), createdAt: normalizedTime(data.createdAt), expiresAt: normalizedTime(data.expiresAt) };
 }
 
 function inMangaloreBbox(latitude, longitude) {
@@ -115,27 +106,23 @@ export async function submitCommunityReport(report) {
       });
       const result = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(result.error || "The community update could not be submitted.");
+      if (result.persistenceConfirmed !== true || !result.report?.id || result.report.status !== "pending") {
+        throw new Error("The backend did not confirm that this report was persisted. Please try again.");
+      }
+      window.dispatchEvent(new CustomEvent("auxilium:community-report-submitted", { detail: { reportId: result.report.id } }));
       return result.report;
     } catch (error) {
       await Promise.all(uploaded.map((photo) => deleteObject(ref(storage, photo.storagePath)).catch(() => undefined)));
       throw error;
     }
   }
-  if (files.length) throw new Error("Photo uploads require a signed-in Firebase account.");
-  const localReport = normalizedReport(`local-${Date.now()}`, { ...payload, status: "pending", createdBy: "local-demo", createdAt: new Date().toISOString() });
-  writeLocal(REPORTS_KEY, [localReport, ...readLocal(REPORTS_KEY)]);
-  return localReport;
+  throw new Error("Sign in with Google to submit a report to the community moderation queue.");
 }
 
 export async function submitRouteRequest(request) {
-  if (!inMangaloreBbox(Number(request.start.latitude), Number(request.start.longitude))
-    || !inMangaloreBbox(Number(request.destination.latitude), Number(request.destination.longitude))) {
-    throw new Error("Both route points must be inside the Mangalore map area.");
-  }
+  const normalized = normalizeRouteRequest(request);
   const payload = {
-    details: request.details.trim(),
-    start: { latitude: Number(request.start.latitude), longitude: Number(request.start.longitude) },
-    destination: { latitude: Number(request.destination.latitude), longitude: Number(request.destination.longitude) },
+    ...normalized,
     status: "pending",
     createdBy: auth?.currentUser?.uid || "local-demo",
   };

@@ -13,6 +13,7 @@ export default function AdminDashboard({ onClose }) {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [busyId, setBusyId] = useState("");
+  const [hasLoaded, setHasLoaded] = useState(false);
 
   async function refresh() {
     setLoading(true);
@@ -20,21 +21,22 @@ export default function AdminDashboard({ onClose }) {
     try {
       const payload = await loadAdminReports();
       setReports(Array.isArray(payload.reports) ? payload.reports : []);
+      setHasLoaded(true);
     } catch (requestError) {
       setError(requestError.message);
     } finally { setLoading(false); }
   }
 
   useEffect(() => {
-    let active = true;
-    loadAdminReports().then((payload) => {
-      if (active) setReports(Array.isArray(payload.reports) ? payload.reports : []);
-    }).catch((requestError) => {
-      if (active) setError(requestError.message);
-    }).finally(() => {
-      if (active) setLoading(false);
-    });
-    return () => { active = false; };
+    const initialLoad = window.setTimeout(refresh, 0);
+    const handleSubmitted = () => refresh();
+    const timer = window.setInterval(refresh, 30_000);
+    window.addEventListener("auxilium:community-report-submitted", handleSubmitted);
+    return () => {
+      window.clearInterval(timer);
+      window.clearTimeout(initialLoad);
+      window.removeEventListener("auxilium:community-report-submitted", handleSubmitted);
+    };
   }, []);
 
   async function moderate(report, decision) {
@@ -67,18 +69,24 @@ export default function AdminDashboard({ onClose }) {
       <p className="eyebrow">Protected administrator area</p>
       <h1>Community reports</h1>
       <p className="profile-page-intro">Only reports approved here are available to the public map and trusted routing service.</p>
-      {error && <p className="form-error" role="alert">{error}</p>}
+      {error && <div className="admin-error" role="alert"><p className="form-error">{error}</p><button className="secondary-button" type="button" onClick={refresh} disabled={loading}>Retry</button></div>}
       {notice && <p className="admin-notice" role="status">{notice}</p>}
-      {loading ? <p>Loading reports…</p> : <>
+      {loading ? <p>Loading reports…</p> : error && !hasLoaded ? <div className="admin-unavailable"><h2>Reports unavailable</h2><p>Counts are not shown because the administrator API did not return trusted Firestore data.</p></div> : <>
         <div className="admin-overview" aria-label="Moderation overview"><div><span>Pending</span><strong>{pending.length}</strong></div><div><span>Approved</span><strong>{approved.length}</strong></div><div><span>Rejected</span><strong>{rejected.length}</strong></div><div><span>Reviewed</span><strong>{reviewed.length}</strong></div></div>
         <h2>Pending ({pending.length})</h2>
-        <div className="admin-report-list">{pending.length ? pending.map((report) => <article className="admin-report" key={report.id}>
+        <div className="admin-report-list">{pending.length ? pending.map((report) => {
+          const latitude = Number(report.latitude);
+          const longitude = Number(report.longitude);
+          const photos = Array.isArray(report.photos) ? report.photos : [];
+          const location = Number.isFinite(latitude) && Number.isFinite(longitude) ? `${latitude.toFixed(6)}, ${longitude.toFixed(6)}` : "Location unavailable";
+          return <article className="admin-report" key={report.id}>
           <div className="admin-report-heading"><h3>{report.title || "Community report"}</h3><span>{report.severity}</span></div>
           <p>{report.details || "No description"}</p>
-          <small>{report.type || "other"} · submitted {dateLabel(report.createdAt)} · {Number(report.latitude).toFixed(6)}, {Number(report.longitude).toFixed(6)} · <a href={`https://www.openstreetmap.org/?mlat=${encodeURIComponent(report.latitude)}&mlon=${encodeURIComponent(report.longitude)}#map=18/${encodeURIComponent(report.latitude)}/${encodeURIComponent(report.longitude)}`} target="_blank" rel="noreferrer">Open location</a></small>
-          {report.photos?.length ? <div className="admin-photo-section"><strong>Photo evidence ({report.photos.length})</strong><div className="admin-photo-grid">{report.photos.map((photo, index) => photo.url ? <a href={photo.url} target="_blank" rel="noreferrer" key={photo.storagePath || index}><img src={photo.url} alt={photo.originalName || `Report evidence ${index + 1}`} /></a> : <span className="admin-photo-error" key={photo.storagePath || index}>{photo.error || "Photo is unavailable."}</span>)}</div></div> : <p className="admin-no-photo">No photo attachments.</p>}
+          <small>{report.type || "other"} · submitted {dateLabel(report.createdAt)} · {location} · {Number.isFinite(latitude) && Number.isFinite(longitude) && <a href={`https://www.openstreetmap.org/?mlat=${encodeURIComponent(latitude)}&mlon=${encodeURIComponent(longitude)}#map=18/${encodeURIComponent(latitude)}/${encodeURIComponent(longitude)}`} target="_blank" rel="noreferrer">Open location</a>}</small>
+          {photos.length ? <div className="admin-photo-section"><strong>Photo evidence ({photos.length})</strong><div className="admin-photo-grid">{photos.map((photo, index) => photo?.url ? <a href={photo.url} target="_blank" rel="noreferrer" key={photo.storagePath || index}><img src={photo.url} alt={photo.originalName || `Report evidence ${index + 1}`} /></a> : <span className="admin-photo-error" key={photo?.storagePath || index}>{photo?.error || "Photo is unavailable."}</span>)}</div></div> : <p className="admin-no-photo">No photo attachments.</p>}
           <div className="admin-report-actions"><button className="primary-button" type="button" disabled={busyId === report.id} onClick={() => moderate(report, "approve")}>Approve</button><button className="secondary-button" type="button" disabled={busyId === report.id} onClick={() => moderate(report, "reject")}>Reject</button></div>
-        </article>) : <p>No pending reports.</p>}</div>
+        </article>;
+        }) : <p>No pending reports.</p>}</div>
         <h2>Review history ({reviewed.length})</h2>
         <div className="admin-report-list">{reviewed.map((report) => <article className="admin-report history" key={report.id}><div className="admin-report-heading"><h3>{report.title || "Community report"}</h3><span>{report.status}</span></div><p>{report.rejectionReason || "Reviewed report"}</p><small>Reviewed {dateLabel(report.reviewedAt)} · reviewer recorded server-side</small></article>)}</div>
       </>}
