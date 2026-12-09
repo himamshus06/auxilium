@@ -164,7 +164,7 @@ function OSMPathOverlay({ paths }) {
   });
 }
 
-function MapView({ profile, canReview = false, onRouteChange }) {
+function MapView({ profile, canReview = false, onRouteChange, controlsOpen = false }) {
   const [start, setStart] = useState(null);
   const [destination, setDestination] = useState(null);
   const [destinationDetails, setDestinationDetails] = useState(null);
@@ -556,7 +556,7 @@ function MapView({ profile, canReview = false, onRouteChange }) {
       })}
       {routes.map((route, index) => <Polyline key={`${index}-${route.distance}`} positions={route.points} eventHandlers={{ click: () => selectRoute(index) }} pathOptions={{ color: index === selectedRouteIndex ? "#2351d8" : "#68758a", weight: index === selectedRouteIndex ? 7 : 4, opacity: index === selectedRouteIndex ? 0.9 : 0.52 }} />)}
     </MapContainer>
-    <div className="location-controls">
+    {controlsOpen && <div className="location-controls">
       <DestinationSearch key={searchResetToken} onSelect={selectSearchedDestination} hasSelection={searchSelected} onClear={clearSearchSelection} />
       {(start || destination) && <div className="selected-point-controls" aria-label="Selected route points">
         {start && <div className="selected-point"><span>Start selected</span><button type="button" className="clear-control" onClick={clearStartPoint} aria-label="Clear start point" title="Clear start point">×</button></div>}
@@ -567,7 +567,7 @@ function MapView({ profile, canReview = false, onRouteChange }) {
       <button type="button" className="location-button secondary" onClick={openReportPanel}>Report a condition</button>
       <button type="button" className="location-button secondary" onClick={openRouteRequestPanel}>Request a missing route</button>
       <p className="location-status" aria-live="polite">{routeLoading ? "Calculating accessible route…" : routeError || reviewSyncError || locationError || (locationLoading ? "Requesting your location…" : tracking ? "Live location active" : currentLocation ? "Location available" : "Location sharing is off")}</p>
-    </div>
+    </div>}
     {destinationDetails?.precision === "approximate" && <p className="destination-precision" role="status">Approximate destination area. The route uses the provider's centre point.</p>}
     {routes.length > 1 && <section className="route-options" aria-label="Alternative routes">
       <p>Route options</p>
