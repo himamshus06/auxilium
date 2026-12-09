@@ -528,32 +528,6 @@ function MapView({ profile, canReview = false, onRouteChange, controlsOpen = fal
       {communityReports.map((report) => <CircleMarker key={report.id} center={[report.latitude, report.longitude]} radius={8} pathOptions={{ color: report.severity === "high" ? "#a52a2a" : "#b87500", fillColor: report.severity === "high" ? "#d65a5a" : "#f0b44d", fillOpacity: 0.9 }}>
         <Popup><strong>Community update</strong><br />{report.title}<br /><small>{report.details}</small><br />Severity: {report.severity}<br /><em>Reported by a community member</em></Popup>
       </CircleMarker>)}
-      {evidence.map((feature) => {
-        const [longitude, latitude] = feature.geometry.coordinates;
-        const properties = feature.properties || {};
-        const isGemini = properties.source === "gemini_ai";
-        const review = reviewDecisions[feature.id] || { decision: "pending", notes: "" };
-        return <CircleMarker key={feature.id} center={[latitude, longitude]} radius={isGemini ? 6 : 7} pathOptions={{ color: isGemini ? "#7046b8" : "#c47b00", fillColor: isGemini ? "#a884db" : "#f2b84b", fillOpacity: 0.9 }}>
-          <Popup>
-            <strong>{isGemini ? "Gemini visual observation" : "Mapillary detection"}</strong><br />
-            Category: {properties.feature_name || properties.evidence_type || "unknown"}<br />
-            Value: {properties.predicted_value || properties.raw_value || "unknown"}<br />
-            {properties.confidence !== undefined && <>Confidence: {Math.round(Number(properties.confidence) * 100)}%<br /></>}
-            {properties.mapillary_image_id && <>Image ID: {properties.mapillary_image_id}<br /></>}
-            {properties.model && <>Model: {properties.model}<br /></>}
-            OSM path: {properties.path_id || "not associated"}<br />
-            Status: {properties.verification_status || "needs_review"}<br />
-            Review: {review.decision}<br />
-            {canReview ? <><input aria-label="Reviewer notes" placeholder="Reviewer notes" value={review.notes || ""} onChange={(event) => updateReviewNotes(feature.id, event.target.value)} onBlur={(event) => reviewEvidence(feature.id, review.decision, event.target.value)} /><br />
-            <span className="evidence-review-actions">
-              <button type="button" onClick={() => reviewEvidence(feature.id, "confirmed")}>Accept</button>
-              <button type="button" onClick={() => reviewEvidence(feature.id, "rejected")}>Reject</button>
-              <button type="button" onClick={() => reviewEvidence(feature.id, "needs_more_evidence")}>Flag</button>
-            </span><br /></> : <em>Review actions are available to authorized reviewers only.</em>}
-            <em>Evidence requires human verification; it is not a confirmed accessibility fact.</em>
-          </Popup>
-        </CircleMarker>;
-      })}
       {routes.map((route, index) => <Polyline key={`${index}-${route.distance}`} positions={route.points} eventHandlers={{ click: () => selectRoute(index) }} pathOptions={{ color: index === selectedRouteIndex ? "#2351d8" : "#68758a", weight: index === selectedRouteIndex ? 7 : 4, opacity: index === selectedRouteIndex ? 0.9 : 0.52 }} />)}
     </MapContainer>
     {controlsOpen && <div className="location-controls">
