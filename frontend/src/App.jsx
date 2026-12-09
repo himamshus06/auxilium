@@ -16,6 +16,7 @@ function App() {
   const [routeDetails, setRouteDetails] = useState(null);
   const [profileError, setProfileError] = useState("");
   const [mobileControlsOpen, setMobileControlsOpen] = useState(false);
+  const [controlsOpen, setControlsOpen] = useState(false);
   const [mobileTab, setMobileTab] = useState("accessibility");
   const [adminPage, setAdminPage] = useState(() => window.location.hash === "#admin");
   const [adminLoading, setAdminLoading] = useState(false);
@@ -207,13 +208,14 @@ function App() {
 
   return <main className="map-page">
       <Suspense fallback={<div className="map-loading" role="status">Loading the accessibility map…</div>}>
-        <MapView profile={user.accessibilityProfile} canReview={user.role === "reviewer" || user.role === "admin"} onRouteChange={setRouteDetails} />
+        <MapView profile={user.accessibilityProfile} canReview={user.role === "reviewer" || user.role === "admin"} onRouteChange={setRouteDetails} controlsOpen={controlsOpen} />
       </Suspense>
     <header className="top-bar">
       <div className="brand"><span>AUXILIUM</span><small>Accessible routing</small></div>
       <div className="top-actions"><button className="account-button" type="button" onClick={() => setProfilePage(true)}>{user.name}</button>{user.role === "admin" && <button className="account-button admin-button" type="button" onClick={openAdminDashboard} disabled={adminLoading}>{adminLoading ? "Checking…" : "Admin"}</button>}</div>
     </header>
-    <section className="route-panel" aria-label="Route settings">
+    <button className="controls-menu-toggle" type="button" onClick={() => setControlsOpen((open) => !open)} aria-expanded={controlsOpen}>{controlsOpen ? "Close menu" : "Menu"}</button>
+    {controlsOpen && <section className="route-panel" aria-label="Route settings">
       <p className="eyebrow">Route preferences</p><h1>Plan your way</h1>
       <p className="panel-copy">Compare pedestrian routes using your mobility profile and available accessibility evidence.</p>
       <div className="preference-list" role="group" aria-label="Accessibility profile">
@@ -222,7 +224,7 @@ function App() {
         )}
       </div>
       <div className="route-summary"><span>Accessibility score</span><strong>{score}<small>/100</small></strong>{routeDetails ? <><p>{(routeDetails.distance / 1000).toFixed(2)} km · {Math.round(routeDetails.duration / 60)} min</p>{routeDetails.communityAlerts?.length > 0 && <p className="route-warning">Community update affects this route. The clearest alternative is shown first.</p>}{routeDetails.warnings?.map((warning) => <p className="route-warning" key={warning}>{warning}</p>)}</> : <p>Choose two points to see a route.</p>}</div>
-    </section>
+    </section>}
     <div className="map-hint">Click once for your start. Click again for your destination.</div>
     <div className="mobile-controls">
       {mobileControlsOpen && <section className="mobile-control-sheet" aria-label="Control center">
@@ -230,6 +232,7 @@ function App() {
         <div className="mobile-tabs" role="tablist" aria-label="Control center sections">
           <button className={mobileTab === "accessibility" ? "active" : ""} type="button" onClick={() => setMobileTab("accessibility")}>Accessibility</button>
           <button className={mobileTab === "route" ? "active" : ""} type="button" onClick={() => setMobileTab("route")}>Route</button>
+          <button className={mobileTab === "menu" ? "active" : ""} type="button" onClick={() => setMobileTab("menu")}>Menu</button>
         </div>
         {mobileTab === "accessibility" ? <div className="mobile-tab-content">
           <p className="sheet-label">Mobility profile</p>
@@ -239,9 +242,13 @@ function App() {
             )}
           </div>
           <p className="sheet-copy">Routes are ranked using mapped conditions and clearly marked evidence.</p>
-        </div> : <div className="mobile-tab-content route-tab-content">
+        </div> : mobileTab === "route" ? <div className="mobile-tab-content route-tab-content">
           <span>Accessibility score</span><strong>{score}<small>/100</small></strong>
           {routeDetails ? <><p>{(routeDetails.distance / 1000).toFixed(2)} km · {Math.round(routeDetails.duration / 60)} min</p>{routeDetails.communityAlerts?.length > 0 && <p className="route-warning">A community update affects this route; an alternative is shown first.</p>}{routeDetails.warnings?.map((warning) => <p className="route-warning" key={warning}>{warning}</p>)}</> : <p>Choose two points on the map to see route details.</p>}
+        </div> : <div className="mobile-tab-content">
+          <p className="sheet-label">Map menu</p>
+          <button className="preference active" type="button" onClick={() => setControlsOpen((open) => !open)} aria-expanded={controlsOpen}>{controlsOpen ? "Hide search & controls" : "Show search & controls"}</button>
+          <p className="sheet-copy">Toggle destination search, live location, and reporting tools on the map.</p>
         </div>}
       </section>}
       <button className="mobile-control-toggle" type="button" onClick={() => setMobileControlsOpen((open) => !open)} aria-expanded={mobileControlsOpen}>{mobileControlsOpen ? "Close controls" : "Control center"}</button>
