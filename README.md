@@ -35,7 +35,7 @@ Start the backend and frontend in two separate terminals:
 **Terminal 1 — Backend (`http://127.0.0.1:8000`):**
 ```bash
 # Linux / macOS
-.venv/bin/python -m backend.server
+python3 -m backend.server
 
 # Windows (PowerShell)
 .\.venv\Scripts\python.exe -m backend.server
