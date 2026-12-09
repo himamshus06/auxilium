@@ -17,6 +17,8 @@ from backend.community import (
     load_trusted_community_reports,
     moderate_firebase_report,
     moderate_firebase_route_request,
+    resolve_firebase_report,
+    delete_firebase_report,
 )
 from backend.routing import PROFILES
 from backend.server import GRAPH, _point, status_payload
@@ -40,7 +42,7 @@ class handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Access-Control-Allow-Origin", os.getenv("AUXILIUM_CORS_ORIGIN", "http://localhost:5173"))
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
-        self.send_header("Access-Control-Allow-Methods", "POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -113,15 +115,24 @@ class handler(BaseHTTPRequestHandler):
             size = int(self.headers.get("Content-Length", "0"))
             if size > 32_000:
                 raise ValueError("Request is too large")
-            request = json.loads(self.rfile.read(size))
+            raw_body = self.rfile.read(size)
+            # Resolve is intentionally a body-less POST.  Treat an empty
+            # body as an empty object while retaining strict JSON parsing
+            # for operations that require a payload.
+            request = json.loads(raw_body) if raw_body.strip() else {}
             is_report_mod = self.path.startswith("/api/admin/community-reports/") and self.path.endswith("/moderate")
             is_route_mod = self.path.startswith("/api/admin/route-requests/") and self.path.endswith("/moderate")
-            if is_report_mod or is_route_mod:
+            is_report_resolve = self.path.startswith("/api/admin/community-reports/") and self.path.endswith("/resolve")
+            if is_report_mod or is_route_mod or is_report_resolve:
                 from backend.community import verify_admin_token
                 authorization = self.headers.get("Authorization", "")
                 token = authorization[7:].strip() if authorization.startswith("Bearer ") else ""
                 verify_admin_token(token)
-                if is_report_mod:
+                if is_report_resolve:
+                    item_id = self.path[len("/api/admin/community-reports/"):-len("/resolve")].strip("/")
+                    result = resolve_firebase_report(token, item_id)
+                    self._send(200, {"report": result})
+                elif is_report_mod:
                     item_id = self.path[len("/api/admin/community-reports/"):-len("/moderate")].strip("/")
                     result = moderate_firebase_report(token, item_id, request.get("decision"), request.get("rejectionReason"))
                     self._send(200, {"report": result})
@@ -174,3 +185,25 @@ class handler(BaseHTTPRequestHandler):
             self._send(400, {"error": str(error)})
         except Exception as error:
             self._send(500, {"error": f"Routing service error: {error}"})
+
+    def do_DELETE(self):
+        prefix = "/api/admin/community-reports/"
+        if not self.path.startswith(prefix) or self.path.endswith("/moderate") or self.path.endswith("/resolve"):
+            self._send(404, {"error": "Not found"})
+            return
+        try:
+            authorization = self.headers.get("Authorization", "")
+            token = authorization[7:].strip() if authorization.startswith("Bearer ") else ""
+            report_id = self.path[len(prefix):].strip("/")
+            result = delete_firebase_report(token, report_id)
+            self._send(200, {"report": result})
+        except AuthenticationError as error:
+            self._send(401, {"error": str(error)})
+        except AuthorizationError as error:
+            self._send(403, {"error": str(error)})
+        except ReportNotFoundError as error:
+            self._send(404, {"error": str(error)})
+        except ValueError as error:
+            self._send(400, {"error": str(error)})
+        except Exception:
+            self._send(503, {"error": "Community report deletion service is temporarily unavailable."})

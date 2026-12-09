@@ -45,6 +45,14 @@ export async function moderateAdminReport(reportId, decision, rejectionReason = 
   });
 }
 
+export async function resolveAdminReport(reportId) {
+  return adminRequest(`/api/admin/community-reports/${encodeURIComponent(reportId)}/resolve`, { method: "POST" });
+}
+
+export async function deleteAdminReport(reportId) {
+  return adminRequest(`/api/admin/community-reports/${encodeURIComponent(reportId)}`, { method: "DELETE" });
+}
+
 export async function moderateAdminRouteRequest(requestId, decision, rejectionReason = "") {
   return adminRequest(`/api/admin/route-requests/${encodeURIComponent(requestId)}/moderate`, {
     method: "POST",

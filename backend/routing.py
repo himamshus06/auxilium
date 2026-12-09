@@ -18,7 +18,9 @@ from typing import Iterable
 
 PROFILES = {"general", "wheelchair", "walking_difficulty"}
 VERIFIED = {"verified", "confirmed", "human_verified"}
-COMMUNITY_ELIGIBLE_STATUSES = {"published", "verified"}
+# ``published`` and ``verified`` are retained for older Firestore documents.
+# New moderation writes use ``approved``.
+COMMUNITY_ELIGIBLE_STATUSES = {"approved", "published", "verified"}
 COMMUNITY_TYPES = {"construction", "blocked", "surface_hazard", "missing_accessibility", "other"}
 COMMUNITY_SEVERITIES = {"low", "medium", "high"}
 EARTH_RADIUS_M = 6_371_000
@@ -98,9 +100,6 @@ def normalize_community_reports(reports, now=None):
         except (TypeError, ValueError):
             continue
         if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
-            continue
-        expires = _parse_time(report.get("expiresAt"))
-        if expires and expires <= now:
             continue
         created = _parse_time(report.get("createdAt"))
         report_type = str(report.get("type") or "other").strip().lower()
