@@ -186,10 +186,7 @@ function MapView({ profile, canReview = false, onRouteChange }) {
   const [communityPanel, setCommunityPanel] = useState(null);
   const [reportSelectingPoint, setReportSelectingPoint] = useState(false);
   const [reportPoint, setReportPoint] = useState(null);
-  const [reportForm, setReportForm] = useState({ type: "construction", title: "", details: "", severity: "medium", latitude: "", longitude: "", expiresAt: "" });
-  const [reportPhotos, setReportPhotos] = useState([]);
-  const [photoUploadProgress, setPhotoUploadProgress] = useState(0);
-  const [photoError, setPhotoError] = useState("");
+  const [reportForm, setReportForm] = useState({ type: "construction", title: "", details: "", severity: "medium", latitude: "", longitude: "" });
   const [requestDetails, setRequestDetails] = useState("");
   const [communitySaving, setCommunitySaving] = useState(false);
   const [routeRequestSaving, setRouteRequestSaving] = useState(false);
@@ -436,44 +433,6 @@ function MapView({ profile, canReview = false, onRouteChange }) {
     setMapFocusPoint(null);
   }
 
-  function handlePhotoSelection(event) {
-    const selected = [...event.target.files];
-    if (reportPhotos.length + selected.length > 5) {
-      setCommunityError("You can attach up to 5 photos.");
-      setPhotoError("You can attach up to 5 photos.");
-      event.target.value = "";
-      return;
-    }
-    const existing = new Set(reportPhotos.map(({ file }) => `${file.name}:${file.size}:${file.lastModified}`));
-    const additions = [];
-    for (const file of selected) {
-      const extension = file.name.split(".").pop()?.toLowerCase() || "";
-      if (!["image/jpeg", "image/png", "image/webp"].includes(file.type) || !["jpg", "jpeg", "png", "webp"].includes(extension)) {
-        setPhotoError(`${file.name} is not a supported JPEG, PNG, or WebP image.`);
-        continue;
-      }
-      if (file.size > 5 * 1024 * 1024) {
-        setPhotoError(`${file.name} is larger than 5 MB.`);
-        continue;
-      }
-      const key = `${file.name}:${file.size}:${file.lastModified}`;
-      if (!existing.has(key)) additions.push({ file, preview: URL.createObjectURL(file) });
-      existing.add(key);
-    }
-    setReportPhotos((photos) => [...photos, ...additions]);
-    if (additions.length && !selected.some((file) => file.size > 5 * 1024 * 1024 || !["image/jpeg", "image/png", "image/webp"].includes(file.type))) setPhotoError("");
-    event.target.value = "";
-  }
-
-  function removePhoto(index) {
-    setReportPhotos((photos) => {
-      const next = [...photos];
-      URL.revokeObjectURL(next[index].preview);
-      next.splice(index, 1);
-      return next;
-    });
-  }
-
   function useCurrentLocationForReport() {
     if (currentLocation?.point) {
       applyReportPoint(currentLocation.point);
@@ -511,27 +470,18 @@ function MapView({ profile, canReview = false, onRouteChange }) {
     event.preventDefault();
     setCommunitySaving(true);
     setCommunityError("");
-    if (photoError) {
-      setCommunityError(photoError);
-      setCommunitySaving(false);
-      return;
-    }
     if (!validReportLocation) {
       setCommunityError("Choose a valid report location using your current location or a map point.");
       setCommunitySaving(false);
       return;
     }
     try {
-      await submitCommunityReport({ ...reportForm, photos: reportPhotos.map(({ file }) => file), onUploadProgress: setPhotoUploadProgress });
+      await submitCommunityReport(reportForm);
       setCommunitySuccess("Report submitted successfully! Pending admin verification.");
       setCommunityPanel(null);
       setReportPoint(null);
       setReportSelectingPoint(false);
-      setReportForm({ type: "construction", title: "", details: "", severity: "medium", latitude: reportForm.latitude, longitude: reportForm.longitude, expiresAt: "" });
-      reportPhotos.forEach(({ preview }) => URL.revokeObjectURL(preview));
-      setReportPhotos([]);
-      setPhotoError("");
-      setPhotoUploadProgress(0);
+      setReportForm({ type: "construction", title: "", details: "", severity: "medium", latitude: reportForm.latitude, longitude: reportForm.longitude });
     } catch (error) {
       setCommunityError(error.message || "The update could not be submitted.");
     } finally { setCommunitySaving(false); }
@@ -639,9 +589,6 @@ function MapView({ profile, canReview = false, onRouteChange }) {
         {validReportLocation ? <div className="report-location-preview"><strong>Report location selected</strong><span>{Number(reportForm.latitude).toFixed(6)}, {Number(reportForm.longitude).toFixed(6)}</span><button type="button" className="text-button" onClick={clearReportLocation}>Clear and choose again</button></div> : <p className="community-copy">A report location is required. It is separate from your route start and destination.</p>}
         <div className="community-coordinate-grid"><label>Latitude<input required type="number" step="any" value={reportForm.latitude} onChange={(event) => { setReportPoint(null); setReportForm({ ...reportForm, latitude: event.target.value }); }} /></label><label>Longitude<input required type="number" step="any" value={reportForm.longitude} onChange={(event) => { setReportPoint(null); setReportForm({ ...reportForm, longitude: event.target.value }); }} /></label></div>
         <label>Severity<select value={reportForm.severity} onChange={(event) => setReportForm({ ...reportForm, severity: event.target.value })}><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option></select></label>
-        <label>Optional photos<input type="file" accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp" multiple onChange={handlePhotoSelection} /></label>
-        {reportPhotos.length > 0 && <div className="photo-preview-grid">{reportPhotos.map(({ file, preview }, index) => <div className="photo-preview" key={`${file.name}-${file.lastModified}`}><img src={preview} alt={`Selected evidence ${index + 1}`} /><button type="button" onClick={() => removePhoto(index)} aria-label={`Remove ${file.name}`}>×</button></div>)}</div>}
-        {communitySaving && reportPhotos.length > 0 && <p className="community-copy" role="status">Uploading photos: {photoUploadProgress}%</p>}
         <button className="primary-button" type="submit" disabled={!canSubmitReport}>{communitySaving ? "Submitting…" : "Submit update"}</button>
       </form>
     </section>}

@@ -66,13 +66,15 @@ class RoutingTests(unittest.TestCase):
     def test_community_trust_policy_status_and_expiry(self):
         now = datetime.now(timezone.utc)
         reports = normalize_community_reports([
+            {"id": "approved", "status": "approved", "type": "construction", "severity": "low", "latitude": 12.9, "longitude": 74.81},
             {"id": "published", "status": "published", "type": "construction", "severity": "medium", "latitude": 12.9, "longitude": 74.81},
             {"id": "verified", "status": "verified", "type": "blocked", "severity": "high", "latitude": 12.9, "longitude": 74.81},
             {"id": "pending", "status": "pending", "type": "blocked", "severity": "high", "latitude": 12.9, "longitude": 74.81},
             {"id": "rejected", "status": "rejected", "type": "blocked", "severity": "high", "latitude": 12.9, "longitude": 74.81},
-            {"id": "expired", "status": "published", "type": "blocked", "severity": "high", "latitude": 12.9, "longitude": 74.81, "expiresAt": (now - timedelta(days=1)).isoformat()},
+            {"id": "legacy-expiry", "status": "published", "type": "blocked", "severity": "high", "latitude": 12.9, "longitude": 74.81, "expiresAt": (now - timedelta(days=1)).isoformat()},
+            {"id": "resolved", "status": "resolved", "type": "blocked", "severity": "high", "latitude": 12.9, "longitude": 74.81},
         ], now=now)
-        self.assertEqual({report["id"] for report in reports}, {"published", "verified"})
+        self.assertEqual({report["id"] for report in reports}, {"approved", "published", "verified", "legacy-expiry"})
 
     def test_duplicate_and_far_reports_do_not_duplicate_penalties(self):
         graph = PedestrianGraph([feature("path", [[0, 0], [0.001, 0]], highway="footway")])

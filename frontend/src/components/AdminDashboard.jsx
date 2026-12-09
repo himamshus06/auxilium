@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { loadAdminReports, loadAdminRouteRequests, moderateAdminReport, moderateAdminRouteRequest } from "../services/admin";
+import { deleteAdminReport, loadAdminReports, loadAdminRouteRequests, moderateAdminReport, moderateAdminRouteRequest, resolveAdminReport } from "../services/admin";
 
 function dateLabel(value) {
   if (!value) return "Date unavailable";
@@ -73,6 +73,28 @@ export default function AdminDashboard({ onClose }) {
     } catch (requestError) { setError(requestError.message); } finally { setBusyId(""); }
   }
 
+  async function resolve(report) {
+    if (!window.confirm("Mark this approved report as resolved? It will disappear from the public map.")) return;
+    setBusyId(report.id);
+    setError("");
+    try {
+      await resolveAdminReport(report.id);
+      setNotice("Report marked as resolved.");
+      await refresh();
+    } catch (requestError) { setError(requestError.message); } finally { setBusyId(""); }
+  }
+
+  async function remove(report) {
+    if (!window.confirm("Permanently delete this report? This cannot be undone.")) return;
+    setBusyId(report.id);
+    setError("");
+    try {
+      await deleteAdminReport(report.id);
+      setNotice("Report deleted permanently.");
+      await refresh();
+    } catch (requestError) { setError(requestError.message); } finally { setBusyId(""); }
+  }
+
   async function moderateRouteRequest(request, decision) {
     let rejectionReason = "";
     if (decision === "reject") {
@@ -101,7 +123,7 @@ export default function AdminDashboard({ onClose }) {
   }
 
   const pending = reports.filter((report) => report.status === "pending");
-  const approved = reports.filter((report) => report.status === "published" || report.status === "verified");
+  const approved = reports.filter((report) => report.status === "approved" || report.status === "published" || report.status === "verified");
   const rejected = reports.filter((report) => report.status === "rejected");
   const reviewed = reports.filter((report) => report.status !== "pending");
   const isPendingRouteRequest = (request) => !request.status || request.status === "pending";
@@ -131,11 +153,11 @@ export default function AdminDashboard({ onClose }) {
           <p>{report.details || "No description"}</p>
           <small>{report.type || "other"} · submitted {dateLabel(report.createdAt)} · {location} · {Number.isFinite(latitude) && Number.isFinite(longitude) && <a href={`https://www.openstreetmap.org/?mlat=${encodeURIComponent(latitude)}&mlon=${encodeURIComponent(longitude)}#map=18/${encodeURIComponent(latitude)}/${encodeURIComponent(longitude)}`} target="_blank" rel="noreferrer">Open location</a>}</small>
           {photos.length ? <div className="admin-photo-section"><strong>Photo evidence ({photos.length})</strong><div className="admin-photo-grid">{photos.map((photo, index) => photo?.url ? <a href={photo.url} target="_blank" rel="noreferrer" key={photo.storagePath || index}><img src={photo.url} alt={photo.originalName || `Report evidence ${index + 1}`} /></a> : <span className="admin-photo-error" key={photo?.storagePath || index}>{photo?.error || "Photo is unavailable."}</span>)}</div></div> : <p className="admin-no-photo">No photo attachments.</p>}
-          <div className="admin-report-actions"><button className="primary-button" type="button" disabled={busyId === report.id} onClick={() => moderate(report, "approve")}>Approve</button><button className="secondary-button" type="button" disabled={busyId === report.id} onClick={() => moderate(report, "reject")}>Reject</button></div>
+          <div className="admin-report-actions"><button className="primary-button" type="button" disabled={busyId === report.id} onClick={() => moderate(report, "approve")}>Approve</button><button className="secondary-button" type="button" disabled={busyId === report.id} onClick={() => moderate(report, "reject")}>Reject</button><button className="secondary-button" type="button" disabled={busyId === report.id} onClick={() => remove(report)}>Delete</button></div>
         </article>;
         }) : <p>No pending reports.</p>}</div>
         <h2>Review history ({reviewed.length})</h2>
-        <div className="admin-report-list">{reviewed.map((report) => <article className="admin-report history" key={report.id}><div className="admin-report-heading"><h3>{report.title || "Community report"}</h3><span>{report.status}</span></div><p>{report.rejectionReason || "Reviewed report"}</p><small>Reviewed {dateLabel(report.reviewedAt)} · reviewer recorded server-side</small></article>)}</div>
+        <div className="admin-report-list">{reviewed.map((report) => { const active = report.status === "approved" || report.status === "published" || report.status === "verified"; return <article className="admin-report history" key={report.id}><div className="admin-report-heading"><h3>{report.title || "Community report"}</h3><span>{report.status}</span></div><p>{report.rejectionReason || (report.status === "resolved" ? "Resolved report" : "Reviewed report")}</p><small>{report.status === "resolved" ? `Resolved ${dateLabel(report.resolvedAt)}` : `Reviewed ${dateLabel(report.reviewedAt)}`} · reviewer recorded server-side</small><div className="admin-report-actions">{active && <button className="secondary-button" type="button" disabled={busyId === report.id} onClick={() => resolve(report)}>Mark as Resolved</button>}<button className="secondary-button" type="button" disabled={busyId === report.id} onClick={() => remove(report)}>Delete</button></div></article>; })}</div>
         <h2>Missing route requests</h2>
         {routeRequestNotice && <p className="admin-notice" role="status">{routeRequestNotice}</p>}
         {routeRequestError ? <div className="admin-unavailable" role="alert"><p>{routeRequestError}</p><button className="secondary-button" type="button" onClick={refresh} disabled={loading}>Retry route requests</button></div> : <>

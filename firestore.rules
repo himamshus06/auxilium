@@ -22,7 +22,7 @@ service cloud.firestore {
     match /communityReports/{reportId} {
       // Public clients can only read already moderated reports. Owners and
       // authorized reviewers may read their private workflow records.
-      allow read: if (resource.data.status in ['published', 'verified'])
+      allow read: if (resource.data.status in ['approved', 'published', 'verified'])
         || (request.auth != null && (
           resource.data.createdBy == request.auth.uid
           || request.auth.token.reviewer == true
@@ -42,9 +42,8 @@ service cloud.firestore {
       // Submission and moderation are server-owned workflows. The Admin SDK
       // writes these fields after verifying the ID token and custom claim.
       allow update: if false;
-      allow delete: if request.auth != null
-        && resource.data.createdBy == request.auth.uid
-        && resource.data.status == 'pending';
+      // Deletion and lifecycle transitions are server-owned admin workflows.
+      allow delete: if false;
     }
     match /routeRequests/{requestId} {
       allow create: if request.auth != null

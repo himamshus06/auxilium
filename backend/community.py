@@ -30,11 +30,6 @@ except ModuleNotFoundError:
 REPORT_TYPES = {"construction", "blocked", "surface_hazard", "missing_accessibility", "other"}
 REPORT_SEVERITIES = {"low", "medium", "high"}
 MANGALORE_BBOX = {"west": 74.78, "south": 12.80, "east": 75.05, "north": 13.00}
-PHOTO_MAX_COUNT = 5
-PHOTO_MAX_BYTES = 5 * 1024 * 1024
-PHOTO_TYPES = {"image/jpeg", "image/png", "image/webp"}
-PHOTO_NAME = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
-ORIGINAL_PHOTO_NAME = re.compile(r"^[A-Za-z0-9._ -]{1,120}$")
 LOGGER = logging.getLogger("auxilium.community")
 
 
@@ -253,56 +248,9 @@ def create_firebase_report(id_token: str, report: dict):
     report_id = str(report.get("reportId") or uuid.uuid4()).strip()
     if not re.fullmatch(r"[A-Za-z0-9_-]{12,80}", report_id):
         raise ValueError("Report ID is invalid.")
-    raw_photos = report.get("photos") or []
-    if not isinstance(raw_photos, list) or len(raw_photos) > PHOTO_MAX_COUNT:
-        raise ValueError(f"A report can contain at most {PHOTO_MAX_COUNT} photos.")
-    photos = []
-    if raw_photos:
-        try:
-            bucket = _storage_bucket()
-        except Exception as error:
-            raise ValueError("Firebase Storage is not configured for photo evidence.") from error
-        seen_paths = set()
-        for item in raw_photos:
-            if not isinstance(item, dict):
-                raise ValueError("Photo metadata is invalid.")
-            storage_path = str(item.get("storagePath") or "")
-            original_name = str(item.get("originalName") or "").strip()
-            content_type = str(item.get("contentType") or "").lower()
-            try:
-                size_bytes = int(item.get("sizeBytes"))
-            except (TypeError, ValueError) as error:
-                raise ValueError("Photo size is invalid.") from error
-            expected_prefix = f"communityReports/{decoded['uid']}/{report_id}/"
-            filename = storage_path[len(expected_prefix):] if storage_path.startswith(expected_prefix) else ""
-            if not filename or not PHOTO_NAME.fullmatch(filename) or storage_path in seen_paths:
-                raise ValueError("Photo storage path is invalid.")
-            if content_type not in PHOTO_TYPES or not ORIGINAL_PHOTO_NAME.fullmatch(original_name) or not 1 <= size_bytes <= PHOTO_MAX_BYTES:
-                raise ValueError("Photo metadata is invalid.")
-            try:
-                blob = bucket.blob(storage_path)
-                blob.reload()
-                actual_size = int(blob.size or 0)
-                actual_type = str(blob.content_type or "").lower()
-            except Exception as error:
-                raise ValueError("Uploaded photo could not be verified.") from error
-            if actual_size != size_bytes or actual_type not in PHOTO_TYPES or actual_type != content_type:
-                raise ValueError("Uploaded photo metadata does not match the stored object.")
-            seen_paths.add(storage_path)
-            photos.append({
-                "storagePath": storage_path,
-                "originalName": original_name,
-                "contentType": content_type,
-                "sizeBytes": size_bytes,
-                "uploadedAt": datetime.now(timezone.utc).isoformat(),
-            })
+    if report.get("photos"):
+        raise ValueError("Photo attachments are no longer supported for community reports.")
 
-    expires_at = report.get("expiresAt")
-    if expires_at:
-        try:
-            expires_at = datetime.fromisoformat(str(expires_at).replace("Z", "+00:00")).astimezone(timezone.utc)
-        except ValueError as error:
-            raise ValueError("Report expiry must be a valid ISO timestamp.") from error
     document = firestore.client().collection("communityReports").document(report_id)
     payload = {
         "type": report_type,
@@ -314,13 +262,11 @@ def create_firebase_report(id_token: str, report: dict):
         "status": "pending",
         "createdBy": decoded["uid"],
         "createdAt": firestore.SERVER_TIMESTAMP,
-        "expiresAt": expires_at,
-        "photos": photos,
         "reviewedBy": None,
         "reviewedAt": None,
     }
     document.set(payload)
-    return {"id": document.id, "type": report_type, "title": title, "details": details, "severity": severity, "latitude": latitude, "longitude": longitude, "status": "pending", "createdBy": decoded["uid"], "photos": photos}
+    return {"id": document.id, "type": report_type, "title": title, "details": details, "severity": severity, "latitude": latitude, "longitude": longitude, "status": "pending", "createdBy": decoded["uid"]}
 
 
 def firestore_to_json(value):
@@ -512,11 +458,60 @@ def moderate_firebase_report(id_token: str, report_id: str, decision: str, rejec
         "communityReports",
         report_id,
         decision,
-        "published",
+        "approved",
         "Community report was not found.",
         "This community report has already been reviewed.",
         rejection_reason,
     )
+
+
+def _admin_report_transaction(id_token: str, report_id: str, action: str):
+    decoded = verify_admin_token(id_token)
+    if not report_id or len(report_id) > 200:
+        raise ValueError("Report ID is invalid.")
+    _, firestore, _ = _firebase_modules()
+    client = firestore.client()
+    reference = client.collection("communityReports").document(report_id)
+
+    @firestore.transactional
+    def apply_action(transaction):
+        snapshot = reference.get(transaction=transaction)
+        if not snapshot.exists:
+            raise ReportNotFoundError("Community report was not found.")
+        current = snapshot.to_dict() or {}
+        status = str(current.get("status") or "").strip().lower()
+        if action == "resolve":
+            if status not in {"approved", "published", "verified"}:
+                raise ReportAlreadyReviewedError("Only an approved community report can be resolved.")
+            update = {
+                "status": "resolved",
+                "resolvedBy": decoded["uid"],
+                "resolvedAt": firestore.SERVER_TIMESTAMP,
+                "updatedAt": firestore.SERVER_TIMESTAMP,
+            }
+            transaction.update(reference, update)
+            return current, update
+        transaction.delete(reference)
+        return current, {"status": "deleted", "deletedBy": decoded["uid"]}
+
+    current, update = apply_action(client.transaction())
+    if action == "resolve":
+        try:
+            persisted = reference.get().to_dict() or {}
+        except Exception:
+            persisted = {}
+        result = {"id": report_id, **current, **persisted, "status": "resolved", "resolvedBy": decoded["uid"]}
+        result.setdefault("resolvedAt", None)
+        return result
+    return {"id": report_id, "status": "deleted", "deletedBy": decoded["uid"]}
+
+
+def resolve_firebase_report(id_token: str, report_id: str):
+    return _admin_report_transaction(id_token, report_id, "resolve")
+
+
+def delete_firebase_report(id_token: str, report_id: str):
+    return _admin_report_transaction(id_token, report_id, "delete")
 
 
 def moderate_firebase_route_request(id_token: str, request_id: str, decision: str, rejection_reason: str = ""):

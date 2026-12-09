@@ -33,17 +33,14 @@ npm --prefix frontend ci
 Start the backend and frontend in two separate terminals:
 
 **Terminal 1 — Backend (`http://127.0.0.1:8000`):**
-```bash
-# Linux / macOS
-python3 -m backend.server
 
-# Windows (PowerShell)
-.\.venv\Scripts\python.exe -m backend.server
-```
+cd D:\AUXILIUM
+.\scripts\start_backend.ps1 -Port 8000
+
 
 **Terminal 2 — Frontend:**
-```bash
+
+cd D:\AUXILIUM
 npm --prefix frontend run dev
-```
 
 Open the local URL printed by Vite in your browser.

@@ -134,6 +134,9 @@ class FakeModerationClient:
     def update(self, reference, update):
         self.update_payload = update
 
+    def delete(self, reference):
+        self.deleted_reference = reference
+
 
 class FakeTransactionalFirestore:
     SERVER_TIMESTAMP = "server-time"
@@ -199,11 +202,12 @@ class AdminTrustTests(unittest.TestCase):
             report = create_firebase_report("user-token", {
                 "type": "construction", "title": "Road work", "details": "Temporary barrier",
                 "severity": "medium", "latitude": 12.9, "longitude": 74.81,
-                "status": "published", "createdBy": "forged-user",
+                "status": "published", "createdBy": "forged-user", "expiresAt": "2030-01-01T00:00:00Z",
             })
         self.assertEqual(report["status"], "pending")
         self.assertEqual(report["createdBy"], "trusted-user")
         self.assertEqual(firestore.collection_instance.document_instance.saved["status"], "pending")
+        self.assertNotIn("expiresAt", firestore.collection_instance.document_instance.saved)
 
     def test_invalid_location_is_rejected(self):
         firestore = FakeFirestore()
@@ -229,9 +233,26 @@ class AdminTrustTests(unittest.TestCase):
         firestore = FakeTransactionalFirestore()
         with patch("backend.community._firebase_modules", return_value=(FakeAuth({"uid": "admin-uid", "admin": True}), firestore, None)):
             result = moderate_firebase_report("admin-token", "report-123456", "approve")
-        self.assertEqual(result["status"], "published")
+        self.assertEqual(result["status"], "approved")
         self.assertEqual(firestore.client_instance.update_payload["reviewedBy"], "admin-uid")
         self.assertEqual(firestore_to_json(result)["reviewedAt"], None)
+
+    def test_resolve_requires_admin_and_records_resolution(self):
+        from backend.community import resolve_firebase_report
+        firestore = FakeTransactionalFirestore()
+        firestore.client_instance.reference.get = lambda transaction=None: type("Snapshot", (), {"exists": True, "to_dict": lambda self: {"status": "approved", "title": "Road work"}})()
+        with patch("backend.community._firebase_modules", return_value=(FakeAuth({"uid": "admin-uid", "admin": True}), firestore, None)):
+            result = resolve_firebase_report("admin-token", "report-123456")
+        self.assertEqual(result["status"], "resolved")
+        self.assertEqual(firestore.client_instance.update_payload["resolvedBy"], "admin-uid")
+
+    def test_delete_requires_admin_and_uses_transaction(self):
+        from backend.community import delete_firebase_report
+        firestore = FakeTransactionalFirestore()
+        with patch("backend.community._firebase_modules", return_value=(FakeAuth({"uid": "admin-uid", "admin": True}), firestore, None)):
+            result = delete_firebase_report("admin-token", "report-123456")
+        self.assertEqual(result, {"id": "report-123456", "status": "deleted", "deletedBy": "admin-uid"})
+        self.assertIs(firestore.client_instance.deleted_reference, firestore.client_instance.reference)
 
     def test_route_request_moderation_allows_and_discards(self):
         from backend.community import ReportAlreadyReviewedError, moderate_firebase_route_request
